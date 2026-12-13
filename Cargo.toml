@@ -35,7 +35,7 @@ rand = "0.10"
 sha2 = "0.11"
 futures = "0.3"
 crc32fast = "1"
-intmap = "2"
+intmap = "3"
 moka = { version = "0.12", optional = true, features = ["sync"] }
 async-broadcast = "0.7.2"
 range-set-blaze = "0.8.0"

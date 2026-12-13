@@ -14,7 +14,7 @@ const DYNAMIC_BITFIELD_PAGE_SIZE: usize = 32768;
 /// for reference.
 #[derive(Debug)]
 pub(crate) struct DynamicBitfield {
-    pages: intmap::IntMap<RefCell<FixedBitfield>>,
+    pages: intmap::IntMap<u64, RefCell<FixedBitfield>>,
     biggest_page_index: u64,
     unflushed: Vec<u64>,
 }
@@ -38,7 +38,8 @@ impl DynamicBitfield {
                 let resumed = data.len() >= 4;
                 let mut biggest_page_index = 0;
                 if resumed {
-                    let mut pages: intmap::IntMap<RefCell<FixedBitfield>> = intmap::IntMap::new();
+                    let mut pages: intmap::IntMap<u64, RefCell<FixedBitfield>> =
+                        intmap::IntMap::new();
                     let mut data_index = 0;
                     while data_index < data.len() {
                         let parent_index: u64 = (data_index / FIXED_BITFIELD_LENGTH) as u64;
@@ -184,10 +185,10 @@ impl DynamicBitfield {
 
             // It wasn't found on the first page, now get the keys that are bigger
             // than the given index and sort them.
-            let mut keys: Vec<&u64> = self.pages.keys().filter(|key| **key > first_page).collect();
+            let mut keys: Vec<u64> = self.pages.keys().filter(|key| *key > first_page).collect();
             keys.sort();
             for key in keys {
-                if let Some(p) = self.pages.get(*key)
+                if let Some(p) = self.pages.get(key)
                     && let Some(index) = p.borrow().index_of(value, 0)
                 {
                     return Some(key * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
@@ -234,12 +235,12 @@ impl DynamicBitfield {
 
             // It wasn't found on the last page, now get the keys that are smaller
             // than the given index and sort them.
-            let mut keys: Vec<&u64> = self.pages.keys().filter(|key| **key < last_page).collect();
+            let mut keys: Vec<u64> = self.pages.keys().filter(|key| *key < last_page).collect();
             keys.sort();
             keys.reverse();
 
             for key in keys {
-                if let Some(p) = self.pages.get(*key)
+                if let Some(p) = self.pages.get(key)
                     && let Some(index) = p
                         .borrow()
                         .last_index_of(value, FIXED_BITFIELD_BITS_LENGTH as u32 - 1)

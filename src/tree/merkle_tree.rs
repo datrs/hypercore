@@ -37,7 +37,7 @@ pub(crate) struct MerkleTree {
     pub(crate) byte_length: u64,
     pub(crate) fork: u64,
     pub(crate) signature: Option<Signature>,
-    unflushed: IntMap<Node>,
+    unflushed: IntMap<u64, Node>,
     /// Nodes already handed to storage by [`MerkleTree::flush`], kept until their write has
     /// landed. Without these, a lookup between `flush` and the end of its write finds the
     /// node in neither `unflushed` nor storage. Oldest first.
@@ -53,7 +53,7 @@ const NODE_SIZE: u64 = 40;
 /// The nodes of one [`MerkleTree::flush`], readable until `written` is set.
 #[derive(Debug)]
 struct FlushInFlight {
-    nodes: IntMap<Node>,
+    nodes: IntMap<u64, Node>,
     written: Arc<AtomicBool>,
 }
 
@@ -212,7 +212,7 @@ impl MerkleTree {
     ) -> Result<Either<Box<[StoreInfoInstruction]>, NodeByteRange>, HypercoreError> {
         let index = self.validate_hypercore_index(hypercore_index)?;
         // Get nodes out of incoming infos
-        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
 
         // Start with getting the requested node, which will get the length
         // of the byte range
@@ -323,7 +323,7 @@ impl MerkleTree {
         let head = length * 2;
         let mut full_roots = vec![];
         flat_tree::full_roots(head, &mut full_roots);
-        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
         let mut changeset = self.changeset();
 
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
@@ -376,7 +376,7 @@ impl MerkleTree {
         upgrade: Option<&RequestUpgrade>,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, ValuelessProof>, HypercoreError> {
-        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let fork = self.fork;
         let signature = self.signature;
@@ -543,7 +543,7 @@ impl MerkleTree {
         public_key: &VerifyingKey,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, MerkleTreeChangeset>, HypercoreError> {
-        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let mut changeset = self.changeset();
 
@@ -608,7 +608,7 @@ impl MerkleTree {
             return Ok(Either::Right(0));
         }
 
-        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
         let mut count: u64 = 0;
         while !iter.contains(head) {
             match self.optional_node(iter.index(), &nodes)? {
@@ -663,15 +663,8 @@ impl MerkleTree {
             };
 
             self.truncated = true;
-            let mut unflushed_indices_to_delete: Vec<u64> = Vec::new();
-            for node in self.unflushed.iter() {
-                if *node.0 >= 2 * changeset.ancestors {
-                    unflushed_indices_to_delete.push(*node.0);
-                }
-            }
-            for index_to_delete in unflushed_indices_to_delete {
-                self.unflushed.remove(index_to_delete);
-            }
+            self.unflushed
+                .retain(|index, _| index < 2 * changeset.ancestors);
             for flush in &mut self.flushes_in_flight {
                 flush
                     .nodes
@@ -737,7 +730,7 @@ impl MerkleTree {
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, u64>, HypercoreError> {
         // Get nodes out of incoming infos
-        let nodes: IntMap<Option<Node>> = self.infos_to_nodes(infos)?;
+        let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
         // Get offset
         let offset_result = self.byte_offset_from_nodes(index, &nodes)?;
         // Get offset
@@ -752,7 +745,7 @@ impl MerkleTree {
     fn byte_offset_from_nodes(
         &self,
         index: u64,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, u64>, HypercoreError> {
         let index = if (index & 1) == 1 {
             flat_tree::left_span(index)
@@ -804,7 +797,7 @@ impl MerkleTree {
     fn required_node(
         &self,
         index: u64,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<StoreInfoInstruction, Node>, HypercoreError> {
         match self.node(index, nodes, false)? {
             Either::Left(value) => Ok(Either::Left(value)),
@@ -823,7 +816,7 @@ impl MerkleTree {
     fn optional_node(
         &self,
         index: u64,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<StoreInfoInstruction, Option<Node>>, HypercoreError> {
         self.node(index, nodes, true)
     }
@@ -831,7 +824,7 @@ impl MerkleTree {
     fn node(
         &self,
         index: u64,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
         allow_miss: bool,
     ) -> Result<Either<StoreInfoInstruction, Option<Node>>, HypercoreError> {
         // First check the cache
@@ -917,7 +910,7 @@ impl MerkleTree {
         &self,
         head: u64,
         bytes: u64,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, u64>, HypercoreError> {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let mut roots = vec![];
@@ -962,7 +955,7 @@ impl MerkleTree {
         &self,
         root: u64,
         bytes: u64,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, u64>, HypercoreError> {
         if bytes == 0 {
             return Ok(Either::Right(root));
@@ -1010,7 +1003,7 @@ impl MerkleTree {
         &self,
         root: u64,
         bytes: u64,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, u64>, HypercoreError> {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let offset_or_instructions = self.byte_offset_from_nodes(root, nodes)?;
@@ -1059,7 +1052,7 @@ impl MerkleTree {
         seek_root: u64,
         root: u64,
         p: &mut LocalProof,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, ()>, HypercoreError> {
         if let Some(indexed) = indexed {
             let mut iter = flat_tree::Iterator::new(indexed.index);
@@ -1115,7 +1108,7 @@ impl MerkleTree {
         seek_root: u64,
         root: u64,
         p: &mut LocalProof,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, ()>, HypercoreError> {
         let mut iter = flat_tree::Iterator::new(seek_root);
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
@@ -1160,7 +1153,7 @@ impl MerkleTree {
         to: u64,
         sub_tree: u64,
         p: &mut LocalProof,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, ()>, HypercoreError> {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let mut upgrade: Vec<Node> = Vec::new();
@@ -1267,7 +1260,7 @@ impl MerkleTree {
         from: u64,
         to: u64,
         p: &mut LocalProof,
-        nodes: &IntMap<Option<Node>>,
+        nodes: &IntMap<u64, Option<Node>>,
     ) -> Result<Either<Vec<StoreInfoInstruction>, ()>, HypercoreError> {
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let mut additional_upgrade: Vec<Node> = Vec::new();
@@ -1345,10 +1338,10 @@ impl MerkleTree {
     fn infos_to_nodes(
         &self,
         infos: Option<&[StoreInfo]>,
-    ) -> Result<IntMap<Option<Node>>, HypercoreError> {
+    ) -> Result<IntMap<u64, Option<Node>>, HypercoreError> {
         match infos {
             Some(infos) => {
-                let mut nodes: IntMap<Option<Node>> = IntMap::with_capacity(infos.len());
+                let mut nodes: IntMap<u64, Option<Node>> = IntMap::with_capacity(infos.len());
                 for info in infos {
                     let index = index_from_info(info);
                     if !info.miss {
@@ -1710,5 +1703,42 @@ mod tests {
             matches!(tree.byte_range(0, None).unwrap(), Either::Left(_)),
             "once written, node 0 should be read from storage"
         );
+    }
+
+    /// Committing a truncation drops the unflushed nodes past the new length, blanks the
+    /// parents that spanned the cut, and keeps the rest, as JS's `commitTruncation` does. Only
+    /// replaying an oplog that JS hypercore wrote with a truncation in it reaches
+    /// `commit_truncation` today.
+    #[test]
+    fn committing_a_truncation_drops_only_the_unflushed_nodes_past_the_new_length() {
+        // 4 blocks: leaves 0, 2, 4, 6 and parents 1, 5, 3, all unflushed.
+        let mut tree = tree_with_committed_blocks(4);
+        let mut unflushed_before: Vec<u64> = tree.unflushed.keys().collect();
+        unflushed_before.sort();
+        assert_eq!(
+            unflushed_before,
+            vec![0, 1, 2, 3, 4, 5, 6],
+            "precondition: every node of the 4 blocks is unflushed"
+        );
+
+        let Either::Right(changeset) = tree.truncate(3, tree.fork + 1, None).unwrap() else {
+            panic!("the new roots, nodes 1 and 4, are unflushed, so truncating needs no storage");
+        };
+        tree.commit(changeset).unwrap();
+
+        // Length 3 keeps flat-tree indices below 6, so leaf 6 (block 3) is gone. Nodes 5
+        // (blocks 2 and 3) and 3 (blocks 0 to 3) spanned the cut, so they are blanked.
+        let mut unflushed_after: Vec<u64> = tree.unflushed.keys().collect();
+        unflushed_after.sort();
+        assert_eq!(unflushed_after, vec![0, 1, 2, 3, 4, 5]);
+        let mut blanked: Vec<u64> = tree
+            .unflushed
+            .iter()
+            .filter(|(_, node)| node.blank)
+            .map(|(index, _)| index)
+            .collect();
+        blanked.sort();
+        assert_eq!(blanked, vec![3, 5]);
+        assert_eq!(tree.length, 3);
     }
 }
