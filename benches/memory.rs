@@ -3,9 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, Storage};
 use random_access_memory::RandomAccessMemory;
+use std::hint::black_box;
 
 fn bench_create_memory(c: &mut Criterion) {
     c.bench_function("create memory", |b| {

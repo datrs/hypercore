@@ -1,7 +1,8 @@
 use std::time::{Duration, Instant};
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, Storage};
+use std::hint::black_box;
 use tempfile::Builder as TempfileBuilder;
 
 fn bench_create_disk(c: &mut Criterion) {
