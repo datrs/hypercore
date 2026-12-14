@@ -65,7 +65,6 @@
 //! [HypercoreBuilder]: crate::builder::HypercoreBuilder
 //! [examples]: https://github.com/datrs/hypercore/tree/master/examples
 
-pub mod encoding;
 pub mod prelude;
 pub mod replication;
 
@@ -85,7 +84,10 @@ pub use crate::{
     builder::HypercoreBuilder,
     common::{HypercoreError, Store},
     core::{AppendOutcome, GetOptions, Hypercore, Info},
-    crypto::{PartialKeypair, generate_signing_key, sign, verify},
+    crypto::{
+        DEFAULT_NAMESPACE, Manifest, ManifestSigner, PartialKeypair, Prologue,
+        generate_signing_key, sign, verify,
+    },
     storage::{Storage, StorageTraits},
 };
 pub use ed25519_dalek::{
