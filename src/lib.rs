@@ -89,8 +89,8 @@ pub use crate::{
     storage::{Storage, StorageTraits},
 };
 pub use ed25519_dalek::{
-    KEYPAIR_LENGTH, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SecretKey, Signature, SigningKey,
-    VerifyingKey,
+    KEYPAIR_LENGTH, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SecretKey, Signature, SignatureError,
+    SigningKey, VerifyingKey,
 };
 /// The handshake crate whose [`CipherTrait`](hypercore_handshake::CipherTrait) streams
 /// [`Hypercore::replicate`] takes. Name its types through this re-export so they are always the
