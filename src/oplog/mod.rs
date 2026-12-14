@@ -323,7 +323,7 @@ impl Oplog {
         self.entries_length += len as u64;
         self.entries_byte_length += size as u64;
 
-        Ok(vec![StoreInfo::new_content(Store::Oplog, index, &buffer)].into_boxed_slice())
+        Ok(vec![StoreInfo::new_content(Store::Oplog, index, buffer)].into_boxed_slice())
     }
 
     fn fresh(key_pair: PartialKeypair) -> Result<OplogOpenOutcome, HypercoreError> {
@@ -384,7 +384,7 @@ impl Oplog {
         Ok((
             new_header_bits,
             vec![
-                StoreInfo::new_content(Store::Oplog, oplog_slot as u64, &buffer),
+                StoreInfo::new_content(Store::Oplog, oplog_slot as u64, buffer),
                 StoreInfo::new_truncate(Store::Oplog, truncate_index),
             ]
             .into_boxed_slice(),
@@ -511,6 +511,7 @@ fn encode_with_leader<'a>(
 mod tests {
     use super::*;
     use crate::{common::StoreInfoType, crypto::generate_signing_key};
+    use random_access_storage::Bytes;
 
     fn entry_with_user_data(value: &str) -> Entry {
         Entry {
@@ -539,7 +540,7 @@ mod tests {
     }
 
     fn open_entries(oplog_bytes: &[u8]) -> Result<Box<[Entry]>, HypercoreError> {
-        let info = StoreInfo::new_content(Store::Oplog, 0, oplog_bytes);
+        let info = StoreInfo::new_content(Store::Oplog, 0, Bytes::copy_from_slice(oplog_bytes));
         match Oplog::open(&None, Some(info))? {
             Either::Right(outcome) => Ok(outcome.entries.expect("oplog has an entries section")),
             Either::Left(_) => panic!("oplog asked for more data after being given all of it"),

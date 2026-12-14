@@ -55,13 +55,13 @@ default-features = false
 features = ["time"]
 
 [dependencies.random-access-storage]
-version = "6.0.0-alpha"
+version = "6"
 
 [dependencies.random-access-memory]
-version = "4.0.0-alpha"
+version = "4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.random-access-disk]
-version = "4.1.0-alpha"
+version = "4.1"
 default-features = false
 
 [dev-dependencies]

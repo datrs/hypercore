@@ -122,7 +122,7 @@ impl Storage {
                             Ok(buf) => Ok(StoreInfo::new_content(
                                 instruction.store.clone(),
                                 instruction.index,
-                                &buf,
+                                buf,
                             )),
                             Err(RandomAccessError::OutOfBounds { length, .. }) => {
                                 if instruction.allow_miss {
@@ -183,7 +183,7 @@ impl Storage {
                     StoreInfoType::Content => {
                         if !info.miss {
                             if let Some(data) = &info.data {
-                                ra.write(info.index, data).await?;
+                                ra.write(info.index, data.clone()).await?;
                             }
                         } else {
                             ra.del(
@@ -252,6 +252,7 @@ impl Storage {
 mod test {
     use super::*;
     use crate::common::{StoreInfo, StoreInfoInstruction};
+    use random_access_storage::Bytes;
 
     #[tokio::test]
     async fn test_futures_are_owned() -> Result<(), Box<dyn std::error::Error>> {
@@ -261,7 +262,11 @@ mod test {
             let data = b"hello hypercore";
 
             // Write to tree store
-            storage.flush_info(StoreInfo::new_content(Store::Tree, 0, data))
+            storage.flush_info(StoreInfo::new_content(
+                Store::Tree,
+                0,
+                Bytes::from_static(data),
+            ))
         };
         fut.await?;
 
@@ -276,7 +281,11 @@ mod test {
 
         // Write to tree store
         storage
-            .flush_info(StoreInfo::new_content(Store::Tree, 0, data))
+            .flush_info(StoreInfo::new_content(
+                Store::Tree,
+                0,
+                Bytes::from_static(data),
+            ))
             .await?;
 
         // Read it back
@@ -293,8 +302,8 @@ mod test {
         // Write to two different stores, read back together
         storage
             .flush_infos(vec![
-                StoreInfo::new_content(Store::Data, 0, b"block0"),
-                StoreInfo::new_content(Store::Bitfield, 0, b"bits"),
+                StoreInfo::new_content(Store::Data, 0, Bytes::from_static(b"block0")),
+                StoreInfo::new_content(Store::Bitfield, 0, Bytes::from_static(b"bits")),
             ])
             .await?;
 

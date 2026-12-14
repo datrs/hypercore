@@ -77,7 +77,7 @@ impl DynamicBitfield {
             infos_to_flush.push(StoreInfo::new_content(
                 Store::Bitfield,
                 *unflushed_id * data.len() as u64,
-                &data,
+                data,
             ));
             p.dirty = false;
         }
@@ -273,6 +273,7 @@ impl DynamicBitfield {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use random_access_storage::Bytes;
 
     fn assert_value_range(bitfield: &DynamicBitfield, start: u64, length: u64, value: bool) {
         for i in start..start + length {
@@ -281,7 +282,11 @@ mod tests {
     }
 
     fn get_dynamic_bitfield() -> DynamicBitfield {
-        match DynamicBitfield::open(Some(StoreInfo::new_content(Store::Bitfield, 0, &[]))) {
+        match DynamicBitfield::open(Some(StoreInfo::new_content(
+            Store::Bitfield,
+            0,
+            Bytes::new(),
+        ))) {
             Either::Left(_) => panic!("Could not open bitfield"),
             Either::Right(bitfield) => bitfield,
         }

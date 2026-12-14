@@ -695,11 +695,7 @@ impl MerkleTree {
                 ))
             })()
             .expect("Encoding u64 should not fail");
-            infos_to_flush.push(StoreInfo::new_content(
-                Store::Tree,
-                node.index * 40,
-                &buffer,
-            ));
+            infos_to_flush.push(StoreInfo::new_content(Store::Tree, node.index * 40, buffer));
         }
         infos_to_flush
     }

@@ -53,8 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `StorageTraits` now requires `Send + Sync`.
 * Internals were reworked to produce owned (`'static`) futures rather than futures borrowing the
   core, which is what lets replication hold work in flight across calls.
-* `random-access-storage` bumped to `6.0.0-alpha`, `random-access-memory` to `4.0.0-alpha`, and
-  `random-access-disk` to `4.1.0-alpha`.
+* `random-access-storage` bumped to `6.0`, `random-access-memory` to `4.0`, and
+  `random-access-disk` to `4.1`.
+* Data written to storage is held as `Bytes`, which random-access-storage 6.0's `write` takes, so
+  it is no longer copied on its way to storage (it was copied twice: into the pending write, then
+  again by the storage).
 * `hypercore_handshake` bumped to `0.7` and `hypercore-protocol` to `0.8`. Streams passed to
   `Hypercore::replicate` must implement 0.7's `CipherTrait`.
 * The `replication` feature was removed; replication is always included, and `async-broadcast`,
@@ -108,7 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   together with `hypercore_handshake` 0.7 and `hypercore-protocol` 0.8. A connection framed
   with `uint24le_framing` needs 0.2.1, whose stream ends at EOF.
 * A replicator paused partway through a disk read blocked every other operation on that file,
-  so an append on the same core waited forever. Fixed by `random-access-disk` 4.1.0-alpha.
+  so an append on the same core waited forever. Fixed by `random-access-disk` 4.1.
 
 
 
