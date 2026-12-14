@@ -932,10 +932,6 @@ struct ConnectionReplicator {
     discovery_key: [u8; 32],
     public_key: [u8; 32],
     pending_open: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
-    /// Whether this connection already asked `protocol` to open the core's channel. It must ask
-    /// only once: each `open` sends another Open message, and JS protomux rejects a second
-    /// Open for a channel that is already open.
-    channel_open_requested: bool,
     channel_state: Option<ChannelState>,
 }
 
@@ -950,7 +946,6 @@ impl ConnectionReplicator {
             discovery_key,
             public_key,
             pending_open: None,
-            channel_open_requested: false,
             channel_state: None,
         }
     }
@@ -985,26 +980,16 @@ impl ConnectionReplicator {
         Poll::Pending
     }
 
-    fn request_channel_open(&mut self) {
-        if self.channel_open_requested {
-            return;
-        }
-        self.channel_open_requested = true;
-        self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
-    }
-
     fn on_protocol_event(&mut self, event: hypercore_protocol::Event) {
         match event {
             hypercore_protocol::Event::Handshake(_) => {
                 if self.protocol.is_initiator() {
-                    self.request_channel_open();
+                    self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
                 }
             }
-            // As initiator this can arrive after we already asked to open: the remote's Open
-            // was read before our open command ran, so the protocol saw no local channel yet.
             hypercore_protocol::Event::DiscoveryKey(dkey) => {
                 if self.discovery_key == dkey {
-                    self.request_channel_open();
+                    self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
                 } else {
                     warn!("Got discovery key for different core: {dkey:?}");
                 }

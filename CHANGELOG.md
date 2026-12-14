@@ -110,9 +110,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * A `Replicator` never ended when its peer went away, and the dead peer stayed counted. Fixed
   together with `hypercore_handshake` 0.7 and `hypercore-protocol` 0.8. A connection framed
   with `uint24le_framing` needs 0.2.1, whose stream ends at EOF.
-* A connection we initiated could open the core's channel twice, when the peer's Open arrived
-  before our own was sent. JS rejected the second Open, and the reject failed to decode
-  (`received invalid special message`), ending the connection.
 * A replicator paused partway through a disk read blocked every other operation on that file,
   so an append on the same core waited forever. Fixed by `random-access-disk` 4.1.
 
