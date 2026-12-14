@@ -4,10 +4,7 @@ use compact_encoding::{
 };
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SigningKey};
 
-use crate::{
-    PartialKeypair, VerifyingKey,
-    crypto::{Manifest, default_signer_manifest},
-};
+use crate::{PartialKeypair, VerifyingKey, crypto::Manifest};
 
 /// Oplog header.
 #[derive(Debug, Clone)]
@@ -29,7 +26,7 @@ impl Header {
     /// Creates a new Header from given key pair
     pub(crate) fn new(key_pair: PartialKeypair) -> Self {
         let key = key_pair.public.to_bytes();
-        let manifest = default_signer_manifest(key);
+        let manifest = Manifest::compat_signer(key);
         Self {
             key,
             manifest,
@@ -342,15 +339,7 @@ mod tests {
         assert_eq!(header.tree.fork, dec_header.tree.fork);
         assert_eq!(header.tree.length, dec_header.tree.length);
         assert_eq!(header.tree.length, dec_header.tree.length);
-        assert_eq!(header.manifest.hash, dec_header.manifest.hash);
-        assert_eq!(
-            header.manifest.signer.public_key,
-            dec_header.manifest.signer.public_key
-        );
-        assert_eq!(
-            header.manifest.signer.signature,
-            dec_header.manifest.signer.signature
-        );
+        assert_eq!(header.manifest, dec_header.manifest);
         Ok(())
     }
 }
