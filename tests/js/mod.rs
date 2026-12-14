@@ -2,6 +2,7 @@ use std::{
     fs::{create_dir_all, remove_dir_all, remove_file},
     path::Path,
     process::Command,
+    sync::Once,
 };
 
 pub fn cleanup() {
@@ -49,4 +50,22 @@ pub fn js_run_step(step: u8, test_set: &str) {
         "node step {} did not run successfully",
         step
     );
+}
+
+static INSTALL: Once = Once::new();
+
+/// `tests/js/node_modules`, installing it first if any package in `tests/js/package.json` is
+/// missing.
+pub fn node_modules() -> String {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let node_modules = format!("{manifest_dir}/tests/js/node_modules");
+    INSTALL.call_once(|| {
+        let installed = ["hypercore", "hypercore-v11"]
+            .iter()
+            .all(|package| Path::new(&node_modules).join(package).exists());
+        if !installed {
+            install();
+        }
+    });
+    node_modules
 }

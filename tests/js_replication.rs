@@ -1,4 +1,4 @@
-//! Live replication between this crate and JS hypercore (the version in `tests/js`), over TCP.
+//! Live replication between this crate and JS hypercore 10 (`hypercore` in `tests/js`), over TCP.
 //!
 //! `js_interop.rs` checks that the two agree on the bytes on disk; this checks that they
 //! agree on the wire: the Noise handshake, the protomux channel, and hypercore's replication
@@ -17,7 +17,7 @@
 #![cfg(unix)]
 pub mod js;
 
-use std::{path::Path, sync::Once, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hypercore::{Hypercore, HypercoreBuilder, PartialKeypair, Storage, VerifyingKey};
@@ -33,20 +33,6 @@ use uint24le_framing::Uint24LELengthPrefixedFraming;
 
 /// How long any one wait for the other side may take before the test fails instead of hanging.
 const PATIENCE: Duration = Duration::from_secs(10);
-
-static INSTALL: Once = Once::new();
-
-/// `tests/js/node_modules`, installing it first if it is missing.
-fn node_modules() -> String {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let node_modules = format!("{manifest_dir}/tests/js/node_modules");
-    INSTALL.call_once(|| {
-        if !Path::new(&node_modules).join("hypercore").exists() {
-            js::install();
-        }
-    });
-    node_modules
-}
 
 /// Which side starts the Noise handshake. JS's `core.replicate(isInitiator)`.
 #[derive(Clone, Copy, Debug)]
@@ -89,7 +75,7 @@ net = require('net');"
 if (globalThis.core) await core.close();"
                 .into(),
         );
-        config.path_to_node_modules = Some(node_modules());
+        config.path_to_node_modules = Some(js::node_modules());
         let mut repl = config.start().await?;
         let storage_path = storage.path().display().to_string();
         repl.run(format!("storage = {storage_path:?}; {make_core}"))
