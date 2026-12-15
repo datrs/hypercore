@@ -951,7 +951,7 @@ struct ConnectionReplicator {
     inner: HypercoreInner,
     protocol: Protocol,
     discovery_key: [u8; 32],
-    public_key: [u8; 32],
+    key: [u8; 32],
     pending_open: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
     channel_state: Option<ChannelState>,
 }
@@ -959,13 +959,13 @@ struct ConnectionReplicator {
 impl ConnectionReplicator {
     fn new(inner: HypercoreInner, stream: impl CipherTrait + 'static) -> Self {
         let protocol = Protocol::new(Box::new(stream));
-        let public_key = inner.key_pair().public.to_bytes();
-        let discovery_key = discovery_key(&public_key);
+        let key = inner.key();
+        let discovery_key = discovery_key(&key);
         Self {
             inner,
             protocol,
             discovery_key,
-            public_key,
+            key,
             pending_open: None,
             channel_state: None,
         }
@@ -1005,12 +1005,12 @@ impl ConnectionReplicator {
         match event {
             hypercore_protocol::Event::Handshake(_) => {
                 if self.protocol.is_initiator() {
-                    self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
+                    self.pending_open = Some(Box::pin(self.protocol.open(self.key)));
                 }
             }
             hypercore_protocol::Event::DiscoveryKey(dkey) => {
                 if self.discovery_key == dkey {
-                    self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
+                    self.pending_open = Some(Box::pin(self.protocol.open(self.key)));
                 } else {
                     warn!("Got discovery key for different core: {dkey:?}");
                 }

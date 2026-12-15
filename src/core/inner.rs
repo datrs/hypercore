@@ -26,7 +26,6 @@ use super::{AppendOutcome, GetOptions, HypercoreOptions, Info};
 
 #[derive(Debug)]
 pub(crate) struct HypercoreInnerInner {
-    pub(crate) key_pair: PartialKeypair,
     pub(crate) storage: Storage,
     pub(crate) oplog: Oplog,
     pub(crate) tree: MerkleTree,
@@ -196,10 +195,8 @@ impl HypercoreInnerInner {
 
         let oplog = oplog_open_outcome.oplog;
         let header = oplog_open_outcome.header;
-        let key_pair = header.key_pair.clone();
 
         Ok(Self {
-            key_pair,
             storage,
             oplog,
             tree,
@@ -218,12 +215,17 @@ impl HypercoreInnerInner {
             byte_length: self.tree.byte_length,
             contiguous_length: self.header.hints.contiguous_length,
             fork: self.tree.fork,
-            writeable: self.key_pair.secret.is_some(),
+            writeable: self.header.key_pair.secret.is_some(),
         }
     }
 
     pub(crate) fn key_pair(&self) -> &PartialKeypair {
-        &self.key_pair
+        &self.header.key_pair
+    }
+
+    /// The core's key: the signer's public key for a compat core, the manifest hash otherwise.
+    pub(crate) fn key(&self) -> [u8; 32] {
+        self.header.key
     }
 
     #[instrument(ret, skip(self))]
@@ -413,6 +415,9 @@ impl HypercoreInner {
     }
     pub(crate) fn key_pair(&self) -> PartialKeypair {
         self.inner.lock().unwrap().key_pair().clone()
+    }
+    pub(crate) fn key(&self) -> [u8; 32] {
+        self.inner.lock().unwrap().key()
     }
 
     pub(crate) fn has(&self, index: u64) -> bool {
@@ -1085,7 +1090,7 @@ impl Future for VerifyProofFuture {
             // Phase 2: call tree.verify_proof synchronously under the lock.
             let result = {
                 let inner = this.inner.lock().unwrap();
-                let public_key = inner.key_pair.public;
+                let public_key = inner.header.key_pair.public;
                 let infos_opt = this.infos.as_deref();
                 inner.tree.verify_proof(&this.proof, &public_key, infos_opt)
                 // Lock is dropped here.
