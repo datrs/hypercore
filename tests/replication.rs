@@ -1,5 +1,6 @@
 use hypercore::{
-    GetOptions, Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, Storage,
+    GetOptions, Hypercore, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage,
+    generate_signing_key,
     replication::{Replicator, UpdateOptions},
 };
 use hypercore_handshake::{
@@ -1189,4 +1190,115 @@ async fn blocks_being_stored_are_not_requested_again() {
     let (bytes_from_writer, _) = relay.await.unwrap().unwrap();
     let blocks_sent = bytes_from_writer / BLOCK_SIZE;
     assert_eq!(blocks_sent, BLOCK_COUNT, "{bytes_from_writer} bytes sent");
+}
+
+/// A writable core whose key is its manifest hash, and the manifest.
+async fn make_manifest_writer(storage: Storage) -> (Hypercore, Manifest) {
+    let signing_key = generate_signing_key();
+    let manifest = Manifest::default_signer(signing_key.verifying_key().to_bytes());
+    let writer = HypercoreBuilder::new(storage)
+        .key_pair(PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        })
+        .manifest(manifest.clone())
+        .build()
+        .await
+        .unwrap();
+    (writer, manifest)
+}
+
+async fn make_manifest_reader(manifest: &Manifest) -> Hypercore {
+    HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+        .manifest(manifest.clone())
+        .build()
+        .await
+        .unwrap()
+}
+
+/// A reader given the manifest replicates a core whose key is its manifest hash, from the writer
+/// and then from another reader, which serves the writer's signature as it received it.
+#[tokio::test]
+async fn a_manifest_hash_core_replicates_to_readers_with_its_manifest() {
+    let (writer, manifest) = make_manifest_writer(Storage::new_memory().await.unwrap()).await;
+    writer.append(b"hello").await.unwrap();
+    let reader = make_manifest_reader(&manifest).await;
+    assert_eq!(writer.key(), manifest.hash().unwrap());
+    assert_eq!(reader.key(), writer.key());
+    assert!(!reader.info().writeable);
+    assert_eq!(
+        get_via_attached_replicator(&writer, &reader).await,
+        Some(b"hello".to_vec())
+    );
+
+    let second_reader = make_manifest_reader(&manifest).await;
+    assert_eq!(
+        get_via_attached_replicator(&reader, &second_reader).await,
+        Some(b"hello".to_vec())
+    );
+}
+
+/// Reopening finds the key and manifest in storage: from unflushed oplog entries as well as from
+/// a flushed header, and the core goes on signing as before.
+#[tokio::test]
+async fn a_manifest_hash_core_reopens_as_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let storage = || async { Storage::new_disk(&path, false).await.unwrap() };
+    let (writer, manifest) = make_manifest_writer(storage().await).await;
+    writer.append(b"hello").await.unwrap();
+    drop(writer);
+
+    for length_before in 1..10 {
+        let reopened = HypercoreBuilder::new(storage().await)
+            .open(true)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(reopened.key(), manifest.hash().unwrap());
+        assert_eq!(reopened.info().length, length_before);
+        let reader = make_manifest_reader(&manifest).await;
+        assert_eq!(
+            get_via_attached_replicator(&reopened, &reader).await,
+            Some(b"hello".to_vec())
+        );
+        reopened.append(b"more").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_manifest_must_fit_its_key_pair_and_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let storage = || async { Storage::new_disk(&path, false).await.unwrap() };
+    let (writer, manifest) = make_manifest_writer(storage().await).await;
+    drop(writer);
+
+    let other_signing_key = generate_signing_key();
+    let other_manifest = Manifest::default_signer(other_signing_key.verifying_key().to_bytes());
+    let other_key_pair = PartialKeypair {
+        public: other_signing_key.verifying_key(),
+        secret: Some(other_signing_key),
+    };
+    let rejected = [
+        HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+            .key_pair(other_key_pair)
+            .manifest(manifest.clone()),
+        HypercoreBuilder::new(storage().await).manifest(other_manifest),
+        HypercoreBuilder::new(storage().await)
+            .manifest(manifest.clone())
+            .open(true),
+    ];
+    for builder in rejected {
+        let error = builder.build().await.unwrap_err();
+        assert!(
+            matches!(error, HypercoreError::BadArgument { .. }),
+            "{error}"
+        );
+    }
+    HypercoreBuilder::new(storage().await)
+        .manifest(manifest)
+        .build()
+        .await
+        .unwrap();
 }

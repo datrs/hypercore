@@ -121,6 +121,12 @@ impl Manifest {
         Ok(hasher.finalize().into())
     }
 
+    /// Whether a core with this `key` and manifest is "compat": identified by its one signer's
+    /// public key rather than by the manifest's hash. JS `Verifier.isCompat`.
+    pub(crate) fn is_compat(&self, key: &[u8; 32]) -> bool {
+        matches!(self.signers.as_slice(), [signer] if signer.public_key == *key)
+    }
+
     /// Errors for a manifest that its version cannot encode. JS would encode such a manifest
     /// without the fields its version lacks, so that its hash no longer covers them.
     fn check_encodable(&self) -> Result<(), EncodingError> {

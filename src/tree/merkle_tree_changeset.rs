@@ -1,11 +1,6 @@
-use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
-use std::convert::TryFrom;
+use ed25519_dalek::SigningKey;
 
-use crate::{
-    HypercoreError,
-    crypto::{signable_tree, verify},
-    sign,
-};
+use crate::{HypercoreError, crypto::Verifier};
 use hypercore_schema::{Hash, Node};
 
 /// Changeset for a `MerkleTree`. This allows to incrementally change a `MerkleTree` in two steps:
@@ -24,7 +19,7 @@ pub(crate) struct MerkleTreeChangeset {
     pub(crate) roots: Vec<Node>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) hash: Option<Box<[u8]>>,
-    pub(crate) signature: Option<Signature>,
+    pub(crate) signature: Option<Box<[u8]>>,
     pub(crate) upgraded: bool,
 
     // Safeguarding values
@@ -93,41 +88,32 @@ impl MerkleTreeChangeset {
     }
 
     /// Hashes and signs the changeset
-    pub(crate) fn hash_and_sign(&mut self, signing_key: &SigningKey) {
+    pub(crate) fn hash_and_sign(
+        &mut self,
+        verifier: &Verifier,
+        signing_key: &SigningKey,
+    ) -> Result<(), HypercoreError> {
         let hash = self.hash();
-        let signable = self.signable(&hash);
-        let signature = sign(signing_key, &signable);
+        self.signature = Some(verifier.sign(signing_key, &hash, self.length, self.fork)?);
         self.hash = Some(hash);
-        self.signature = Some(signature);
+        Ok(())
     }
 
-    /// Verify and set signature with given public key
+    /// Verify a signature received from a peer and set it
     pub(crate) fn verify_and_set_signature(
         &mut self,
         signature: &[u8],
-        public_key: &VerifyingKey,
+        verifier: &Verifier,
     ) -> Result<(), HypercoreError> {
-        // Verify that the received signature matches the public key
-        let signature =
-            Signature::try_from(signature).map_err(|_| HypercoreError::InvalidSignature {
-                context: "Could not parse signature".to_string(),
-            })?;
         let hash = self.hash();
-        verify(public_key, &self.signable(&hash), Some(&signature))?;
-
-        // Set values to changeset
+        verifier.verify(signature, &hash, self.length, self.fork)?;
         self.hash = Some(hash);
-        self.signature = Some(signature);
+        self.signature = Some(signature.into());
         Ok(())
     }
 
     /// Calculates a hash of the current set of roots
     pub(crate) fn hash(&self) -> Box<[u8]> {
         Hash::tree(&self.roots).as_bytes().into()
-    }
-
-    /// Creates a signable slice from given hash
-    pub(crate) fn signable(&self, hash: &[u8]) -> Box<[u8]> {
-        signable_tree(hash, self.length, self.fork)
     }
 }

@@ -6,7 +6,7 @@ use futures::future::Either;
 use std::convert::{TryFrom, TryInto};
 
 use crate::{
-    HypercoreError, PartialKeypair,
+    HypercoreError,
     common::{BitfieldUpdate, Store, StoreInfo, StoreInfoInstruction},
     tree::MerkleTreeChangeset,
 };
@@ -98,9 +98,10 @@ struct ValidateLeaderOutcome<'a> {
 const INITIAL_HEADER_BITS: [bool; 2] = [true, false];
 
 impl Oplog {
-    /// Opens an existing Oplog from existing byte buffer or creates a new one.
+    /// Opens an existing Oplog from existing byte buffer, or creates a new one starting with
+    /// `new_header` if there is none.
     pub(crate) fn open(
-        key_pair: &Option<PartialKeypair>,
+        new_header: Option<&Header>,
         info: Option<StoreInfo>,
     ) -> Result<Either<StoreInfoInstruction, OplogOpenOutcome>, HypercoreError> {
         match info {
@@ -158,11 +159,11 @@ impl Oplog {
                         entries_byte_length: 0,
                     };
                     OplogOpenOutcome::new(oplog, Header::decode(h2_outcome.state)?.0, Box::new([]))
-                } else if let Some(key_pair) = key_pair {
-                    // There is nothing in the oplog, start from fresh given key pair.
-                    Self::fresh(key_pair.clone())?
+                } else if let Some(new_header) = new_header {
+                    // There is nothing in the oplog, start from fresh with the given header.
+                    Self::fresh(new_header.clone())?
                 } else {
-                    // The storage is empty and no key pair given, erroring
+                    // The storage is empty and no new header given, erroring
                     return Err(HypercoreError::EmptyStorage {
                         store: Store::Oplog,
                     });
@@ -224,8 +225,8 @@ impl Oplog {
                 .expect("Upgraded changeset must have a hash before appended");
             let signature = changeset
                 .signature
+                .clone()
                 .expect("Upgraded changeset must be signed before appended");
-            let signature: Box<[u8]> = signature.to_bytes().into();
             header.tree.root_hash = hash.clone();
             header.tree.signature = signature.clone();
             header.tree.length = changeset.length;
@@ -326,10 +327,9 @@ impl Oplog {
         Ok(vec![StoreInfo::new_content(Store::Oplog, index, buffer)].into_boxed_slice())
     }
 
-    fn fresh(key_pair: PartialKeypair) -> Result<OplogOpenOutcome, HypercoreError> {
+    fn fresh(header: Header) -> Result<OplogOpenOutcome, HypercoreError> {
         let entries_length: u64 = 0;
         let entries_byte_length: u64 = 0;
-        let header = Header::new(key_pair);
         let (header_bits, infos_to_flush) =
             Self::insert_header(&header, entries_byte_length, INITIAL_HEADER_BITS, false)?;
         let oplog = Oplog {
@@ -510,7 +510,7 @@ fn encode_with_leader<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{common::StoreInfoType, crypto::generate_signing_key};
+    use crate::{PartialKeypair, common::StoreInfoType, crypto::generate_signing_key};
     use random_access_storage::Bytes;
 
     fn entry_with_user_data(value: &str) -> Entry {
@@ -541,7 +541,7 @@ mod tests {
 
     fn open_entries(oplog_bytes: &[u8]) -> Result<Box<[Entry]>, HypercoreError> {
         let info = StoreInfo::new_content(Store::Oplog, 0, Bytes::copy_from_slice(oplog_bytes));
-        match Oplog::open(&None, Some(info))? {
+        match Oplog::open(None, Some(info))? {
             Either::Right(outcome) => Ok(outcome.entries.expect("oplog has an entries section")),
             Either::Left(_) => panic!("oplog asked for more data after being given all of it"),
         }
@@ -557,7 +557,7 @@ mod tests {
             public: signing_key.verifying_key(),
             secret: Some(signing_key),
         };
-        let mut fresh = Oplog::fresh(key_pair)?;
+        let mut fresh = Oplog::fresh(Header::compat(key_pair))?;
         let mut oplog_bytes = Vec::new();
         flush_to_bytes(&mut oplog_bytes, &fresh.infos_to_flush);
 

@@ -9,7 +9,7 @@ use crate::common::cache::CacheOptions;
 use crate::{
     common::{BitfieldUpdate, HypercoreError},
     core::inner::HypercoreInnerInner,
-    crypto::PartialKeypair,
+    crypto::{Manifest, PartialKeypair},
     storage::Storage,
 };
 use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
@@ -20,6 +20,7 @@ use inner::update_contiguous_length;
 #[derive(Debug)]
 pub(crate) struct HypercoreOptions {
     pub(crate) key_pair: Option<PartialKeypair>,
+    pub(crate) manifest: Option<Manifest>,
     pub(crate) open: bool,
     #[cfg(feature = "cache")]
     pub(crate) node_cache_options: Option<CacheOptions>,
@@ -29,6 +30,7 @@ impl HypercoreOptions {
     pub(crate) fn new() -> Self {
         Self {
             key_pair: None,
+            manifest: None,
             open: false,
             #[cfg(feature = "cache")]
             node_cache_options: None,
@@ -167,7 +169,7 @@ impl Hypercore {
         for data in batch.as_ref().iter() {
             batch_length += changeset.append(data.as_ref());
         }
-        changeset.hash_and_sign(&secret_key);
+        changeset.hash_and_sign(&ininner!(self).verifier, &secret_key)?;
 
         // Write the received data to the block store
         let byte_length = ininner!(self).tree.byte_length;
@@ -976,6 +978,7 @@ pub(crate) mod tests {
             storage,
             HypercoreOptions {
                 key_pair: Some(key_pair),
+                manifest: None,
                 open: false,
                 #[cfg(feature = "cache")]
                 node_cache_options: None,

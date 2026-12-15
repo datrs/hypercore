@@ -7,16 +7,32 @@ const TREE: [u8; 32] = [
     0x8B, 0x5A, 0xAD, 0x8B, 0x58, 0x81, 0xBF, 0xC0, 0xAD, 0xB5, 0xEF, 0x38, 0xA3, 0x27, 0x5B, 0x9C,
 ];
 
-/// Create a signable buffer for tree. This is treeSignable in Javascript.
-/// See https://github.com/hypercore-protocol/hypercore/blob/70b271643c4e4b1e5ecae5bb579966dfe6361ff3/lib/caps.js#L17
-pub(crate) fn signable_tree(hash: &[u8], length: u64, fork: u64) -> Box<[u8]> {
-    (|| {
-        Ok::<_, EncodingError>(to_encoded_bytes!(
-            &TREE,
-            as_array::<32>(hash)?,
-            length.as_fixed_width(),
-            fork.as_fixed_width()
-        ))
-    })()
-    .expect("Encoding should not fail")
+/// What a non-compat core's signer signs. JS `caps.treeSignable`.
+pub(crate) fn tree_signable(
+    manifest_hash: &[u8; 32],
+    tree_hash: &[u8],
+    length: u64,
+    fork: u64,
+) -> Result<Box<[u8]>, EncodingError> {
+    Ok(to_encoded_bytes!(
+        &TREE,
+        manifest_hash,
+        as_array::<32>(tree_hash)?,
+        length.as_fixed_width(),
+        fork.as_fixed_width()
+    ))
+}
+
+/// What a compat core's signer signs. JS `caps.treeSignableCompat`.
+pub(crate) fn compat_tree_signable(
+    tree_hash: &[u8],
+    length: u64,
+    fork: u64,
+) -> Result<Box<[u8]>, EncodingError> {
+    Ok(to_encoded_bytes!(
+        &TREE,
+        as_array::<32>(tree_hash)?,
+        length.as_fixed_width(),
+        fork.as_fixed_width()
+    ))
 }

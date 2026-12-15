@@ -5,7 +5,6 @@ use std::{
     task::{Context, Poll},
 };
 
-use ed25519_dalek::Signature;
 use futures::future::Either;
 use random_access_storage::BoxFuture;
 use std::sync::Mutex;
@@ -14,7 +13,7 @@ use tracing::instrument;
 use crate::{
     bitfield::Bitfield,
     common::{BitfieldUpdate, HypercoreError, NodeByteRange, StoreInfo, ValuelessProof},
-    crypto::{PartialKeypair, generate_signing_key},
+    crypto::{Manifest, PartialKeypair, Verifier, generate_signing_key},
     data::BlockStore,
     oplog::{Header, MAX_OPLOG_ENTRIES_BYTE_SIZE, Oplog, OplogCreateHeaderOutcome},
     storage::Storage,
@@ -33,6 +32,8 @@ pub(crate) struct HypercoreInnerInner {
     pub(crate) bitfield: Bitfield,
     pub(crate) skip_flush_count: u8,
     pub(crate) header: Header,
+    /// Signs and verifies by the header's key and manifest, which never change.
+    pub(crate) verifier: Verifier,
     pub(crate) events: crate::replication::events::Events,
     /// Held by a [`VerifyAndApplyProofFuture`] from checking that its verified changeset still
     /// applies until it is committed, so two proofs (say, the same upgrade from two peers)
@@ -42,35 +43,59 @@ pub(crate) struct HypercoreInnerInner {
     pub(crate) apply_lock: Arc<futures::lock::Mutex<()>>,
 }
 
+/// The header a new core starts with: compat unless `manifest` is given. With a `manifest` and no
+/// `key_pair` the core is read-only.
+fn new_header(
+    key_pair: Option<PartialKeypair>,
+    manifest: Option<Manifest>,
+) -> Result<Header, HypercoreError> {
+    let Some(manifest) = manifest else {
+        return Ok(Header::compat(key_pair.unwrap_or_else(|| {
+            let signing_key = generate_signing_key();
+            PartialKeypair {
+                public: signing_key.verifying_key(),
+                secret: Some(signing_key),
+            }
+        })));
+    };
+    let signer = Verifier::new(&manifest.hash()?, &manifest)?.signer();
+    let key_pair = key_pair.unwrap_or(PartialKeypair {
+        public: signer,
+        secret: None,
+    });
+    if key_pair.public != signer {
+        return Err(HypercoreError::BadArgument {
+            context: "The key pair is not the manifest's signer".to_string(),
+        });
+    }
+    Ok(Header::with_manifest(manifest, key_pair)?)
+}
+
 impl HypercoreInnerInner {
     pub(crate) async fn new(
         storage: Storage,
-        mut options: HypercoreOptions,
+        options: HypercoreOptions,
     ) -> Result<Self, HypercoreError> {
-        let key_pair: Option<PartialKeypair> = if options.open {
-            if options.key_pair.is_some() {
+        let key_given_by_manifest = options.manifest.as_ref().map(Manifest::hash).transpose()?;
+        let new_header = if options.open {
+            if options.key_pair.is_some() || options.manifest.is_some() {
                 return Err(HypercoreError::BadArgument {
-                    context: "Key pair can not be used when building an openable hypercore"
-                        .to_string(),
+                    context:
+                        "Key pair or manifest can not be used when building an openable hypercore"
+                            .to_string(),
                 });
             }
             None
         } else {
-            Some(options.key_pair.take().unwrap_or_else(|| {
-                let signing_key = generate_signing_key();
-                PartialKeypair {
-                    public: signing_key.verifying_key(),
-                    secret: Some(signing_key),
-                }
-            }))
+            Some(new_header(options.key_pair, options.manifest)?)
         };
 
         // Open/create oplog
-        let mut oplog_open_outcome = match Oplog::open(&key_pair, None)? {
+        let mut oplog_open_outcome = match Oplog::open(new_header.as_ref(), None)? {
             Either::Right(value) => value,
             Either::Left(instruction) => {
                 let info = storage.read_info(instruction).await?;
-                match Oplog::open(&key_pair, Some(info))? {
+                match Oplog::open(new_header.as_ref(), Some(info))? {
                     Either::Right(value) => value,
                     Either::Left(_) => {
                         return Err(HypercoreError::InvalidOperation {
@@ -80,6 +105,13 @@ impl HypercoreInnerInner {
                 }
             }
         };
+        let header = &oplog_open_outcome.header;
+        if key_given_by_manifest.is_some_and(|key| key != header.key) {
+            return Err(HypercoreError::BadArgument {
+                context: "Another hypercore than the manifest's is stored here".to_string(),
+            });
+        }
+        let verifier = Verifier::new(&header.key, &header.manifest)?;
         storage
             .flush_infos(Vec::from(oplog_open_outcome.infos_to_flush))
             .await?;
@@ -175,12 +207,7 @@ impl HypercoreInnerInner {
                         };
                     changeset.ancestors = tree_upgrade.ancestors;
                     changeset.hash = Some(changeset.hash());
-                    changeset.signature =
-                        Some(Signature::try_from(&*tree_upgrade.signature).map_err(|_| {
-                            HypercoreError::InvalidSignature {
-                                context: "Could not parse changeset signature".to_string(),
-                            }
-                        })?);
+                    changeset.signature = Some(tree_upgrade.signature.clone());
 
                     oplog_open_outcome.oplog.update_header_with_changeset(
                         &changeset,
@@ -203,6 +230,7 @@ impl HypercoreInnerInner {
             block_store,
             bitfield,
             header,
+            verifier,
             skip_flush_count: 0,
             events: crate::replication::events::Events::new(),
             apply_lock: Arc::new(futures::lock::Mutex::new(())),
@@ -1090,9 +1118,10 @@ impl Future for VerifyProofFuture {
             // Phase 2: call tree.verify_proof synchronously under the lock.
             let result = {
                 let inner = this.inner.lock().unwrap();
-                let public_key = inner.header.key_pair.public;
                 let infos_opt = this.infos.as_deref();
-                inner.tree.verify_proof(&this.proof, &public_key, infos_opt)
+                inner
+                    .tree
+                    .verify_proof(&this.proof, &inner.verifier, infos_opt)
                 // Lock is dropped here.
             };
 
