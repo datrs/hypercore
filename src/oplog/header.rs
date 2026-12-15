@@ -6,6 +6,10 @@ use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SigningKey};
 
 use crate::{PartialKeypair, VerifyingKey, crypto::Manifest};
 
+// Which optional fields a header has.
+const FLAG_MANIFEST: u8 = 2;
+const FLAG_KEY_PAIR: u8 = 4;
+
 /// Oplog header.
 #[derive(Debug, Clone)]
 pub(crate) struct Header {
@@ -13,8 +17,11 @@ pub(crate) struct Header {
     // pub(crate) external: Option<bool>,
     /// The manifest's hash, or for a compat core its signer's public key.
     pub(crate) key: [u8; 32],
-    pub(crate) manifest: Manifest,
-    pub(crate) key_pair: PartialKeypair,
+    /// Missing until learned from a peer if the core was made from just its key. Never changes
+    /// once set.
+    pub(crate) manifest: Option<Manifest>,
+    /// Missing if the core was made from just its key.
+    pub(crate) key_pair: Option<PartialKeypair>,
     // TODO: This is a keyValueArray in JS
     pub(crate) user_data: Vec<String>,
     pub(crate) tree: HeaderTree,
@@ -25,7 +32,7 @@ impl Header {
     /// The header of a new compat core, identified by the key pair's public key.
     pub(crate) fn compat(key_pair: PartialKeypair) -> Self {
         let key = key_pair.public.to_bytes();
-        Self::new(key, Manifest::compat_signer(key), key_pair)
+        Self::new(key, Some(Manifest::compat_signer(key)), Some(key_pair))
     }
 
     /// The header of a new core identified by the hash of `manifest`.
@@ -33,10 +40,16 @@ impl Header {
         manifest: Manifest,
         key_pair: PartialKeypair,
     ) -> Result<Self, EncodingError> {
-        Ok(Self::new(manifest.hash()?, manifest, key_pair))
+        Ok(Self::new(manifest.hash()?, Some(manifest), Some(key_pair)))
     }
 
-    fn new(key: [u8; 32], manifest: Manifest, key_pair: PartialKeypair) -> Self {
+    /// The header of a new read-only replica of the core with this `key`, about which nothing else
+    /// is known yet.
+    pub(crate) fn from_key(key: [u8; 32]) -> Self {
+        Self::new(key, None, None)
+    }
+
+    fn new(key: [u8; 32], manifest: Option<Manifest>, key_pair: Option<PartialKeypair>) -> Self {
         Self {
             key,
             manifest,
@@ -209,41 +222,55 @@ impl CompactEncoding for HeaderHints {
 
 impl CompactEncoding for Header {
     fn encoded_size(&self) -> Result<usize, EncodingError> {
-        Ok(1 + 1
-            + 32
-            + sum_encoded_size!(
-                self.manifest,
-                self.key_pair,
-                self.user_data,
-                self.tree,
-                self.hints
-            ))
+        let mut size = 1 + 1 + 32 + sum_encoded_size!(self.user_data, self.tree, self.hints);
+        if let Some(manifest) = &self.manifest {
+            size += manifest.encoded_size()?;
+        }
+        if let Some(key_pair) = &self.key_pair {
+            size += key_pair.encoded_size()?;
+        }
+        Ok(size)
     }
 
     fn encode<'a>(&self, buffer: &'a mut [u8]) -> Result<&'a mut [u8], EncodingError> {
-        let rest = write_array(&[1, 2 | 4], buffer)?;
-        Ok(map_encode!(
-            rest,
-            self.key,
-            self.manifest,
-            self.key_pair,
-            self.user_data,
-            self.tree,
-            self.hints
-        ))
+        let mut flags = 0;
+        if self.manifest.is_some() {
+            flags |= FLAG_MANIFEST;
+        }
+        if self.key_pair.is_some() {
+            flags |= FLAG_KEY_PAIR;
+        }
+        let rest = write_array(&[1, flags], buffer)?;
+        let mut rest = self.key.encode(rest)?;
+        if let Some(manifest) = &self.manifest {
+            rest = manifest.encode(rest)?;
+        }
+        if let Some(key_pair) = &self.key_pair {
+            rest = key_pair.encode(rest)?;
+        }
+        Ok(map_encode!(rest, self.user_data, self.tree, self.hints))
     }
 
     fn decode(buffer: &[u8]) -> Result<(Self, &[u8]), EncodingError>
     where
         Self: Sized,
     {
-        let ([_version, _flags], rest) = take_array::<2>(buffer)?;
-        let (key, rest) = take_array::<32>(rest)?;
-        let ((manifest, key_pair, user_data, tree, hints), rest) = map_decode!(
-            rest, [
-                Manifest, PartialKeypair, Vec<String>, HeaderTree, HeaderHints
-            ]
-        );
+        let ([_version, flags], rest) = take_array::<2>(buffer)?;
+        let (key, mut rest) = take_array::<32>(rest)?;
+        let mut manifest = None;
+        if flags & FLAG_MANIFEST != 0 {
+            let (decoded, remaining) = Manifest::decode(rest)?;
+            manifest = Some(decoded);
+            rest = remaining;
+        }
+        let mut key_pair = None;
+        if flags & FLAG_KEY_PAIR != 0 {
+            let (decoded, remaining) = PartialKeypair::decode(rest)?;
+            key_pair = Some(decoded);
+            rest = remaining;
+        }
+        let ((user_data, tree, hints), rest) =
+            map_decode!(rest, [Vec<String>, HeaderTree, HeaderHints]);
         Ok((
             Header {
                 key,
@@ -327,11 +354,25 @@ mod tests {
         let encoded = to_encoded_bytes!(&header);
         let ((dec_header,), rest) = map_decode!(&encoded, [Header]);
         assert!(rest.is_empty());
-        assert_eq!(header.key_pair.public, dec_header.key_pair.public);
+        assert_eq!(
+            header.key_pair.unwrap().public,
+            dec_header.key_pair.unwrap().public
+        );
         assert_eq!(header.tree.fork, dec_header.tree.fork);
         assert_eq!(header.tree.length, dec_header.tree.length);
         assert_eq!(header.tree.length, dec_header.tree.length);
         assert_eq!(header.manifest, dec_header.manifest);
+        Ok(())
+    }
+
+    #[test]
+    fn encode_header_with_only_a_key() -> Result<(), EncodingError> {
+        let encoded = to_encoded_bytes!(&Header::from_key([7; 32]));
+        let ((decoded,), rest) = map_decode!(&encoded, [Header]);
+        assert!(rest.is_empty());
+        assert_eq!(decoded.key, [7; 32]);
+        assert!(decoded.manifest.is_none());
+        assert!(decoded.key_pair.is_none());
         Ok(())
     }
 }

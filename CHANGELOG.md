@@ -21,15 +21,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `HypercoreBuilder::manifest` makes a core whose key is its manifest's hash, as JS hypercore 11
   and corestore 7 do by default. It signs and verifies as JS does, checked byte for byte against
   JS hypercore 11.42.0. Given a manifest and no key pair, the core is a read-only replica. One
-  signer only: multiple signers, `allow_patch`, prologues and version 0 manifests are errors. A
-  reader must be given the manifest, as peers do not exchange manifests yet. Without a manifest,
-  cores are compat as before.
+  signer only: multiple signers, `allow_patch`, prologues and version 0 manifests are errors.
+  Without a manifest, cores are compat as before.
+* `HypercoreBuilder::key` makes a read-only replica from a core's key alone, whichever kind of core
+  it is, like JS `new Hypercore(storage, key)`. Peers exchange manifests as JS hypercore 11 does:
+  the replica asks for the manifest along with its first upgrade, checks it against the key, and
+  stores it before anything verified with it. Checked live against JS hypercore 11.42.0 in both
+  directions (`tests/js_replication.rs`).
+* `Hypercore::manifest`, JS `core.manifest`. `None` until a replica made from a key learns it.
 * `Hypercore::key` and `Hypercore::discovery_key`, JS `core.key` and `core.discoveryKey`. The key
   is what identifies a core, and replication now opens channels with it rather than with
   `key_pair().public`. The two are equal for the compat cores made today, but not for a core
   whose key is its manifest hash.
 
 ### Changed
+
+* **Breaking:** `Hypercore::key_pair` returns an `Option`: a replica made from a key has none. Use
+  `Hypercore::key` to identify a core.
+* An oplog header too large for its 4096 byte slot, which takes a very large manifest, is an error
+  instead of overwriting what follows it.
+* `Manifest` and its parts are now defined in `hypercore_schema` and re-exported here.
 
 ### Removed
 

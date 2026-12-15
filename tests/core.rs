@@ -2,17 +2,9 @@ pub mod common;
 
 use anyhow::Result;
 use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
-use hypercore::{GetOptions, Hypercore, HypercoreBuilder, PartialKeypair, Storage};
+use hypercore::{GetOptions, HypercoreBuilder, Storage};
 use hypercore_schema::{RequestBlock, RequestUpgrade};
 use tempfile::Builder;
-
-/// What a reader of `writer` is made with.
-fn public_key_only(writer: &Hypercore) -> PartialKeypair {
-    PartialKeypair {
-        public: writer.key_pair().public,
-        secret: None,
-    }
-}
 
 #[tokio::test]
 async fn hypercore_new() -> Result<()> {
@@ -57,7 +49,7 @@ async fn hypercore_make_read_only() -> Result<()> {
         let hypercore = create_hypercore(&dir.path().to_string_lossy()).await?;
         hypercore.append(b"Hello").await?;
         hypercore.append(b"World!").await?;
-        hypercore.key_pair().clone()
+        hypercore.key_pair().unwrap()
     };
     assert!(storage_contains_data(
         dir.path(),
@@ -69,7 +61,7 @@ async fn hypercore_make_read_only() -> Result<()> {
         assert_eq!(&hypercore.get(0).await?.unwrap(), b"Hello");
         assert_eq!(&hypercore.get(1).await?.unwrap(), b"World!");
         assert!(hypercore.make_read_only().await?);
-        hypercore.key_pair().clone()
+        hypercore.key_pair().unwrap()
     };
     assert!(read_key_pair.secret.is_none());
     assert!(!storage_contains_data(
@@ -264,7 +256,7 @@ async fn a_clear_keeps_a_neighbouring_block_arriving_at_the_same_time() -> Resul
         let dir = Builder::new().prefix("clear_and_receive").tempdir()?;
         let reader =
             HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
-                .key_pair(public_key_only(&writer))
+                .key(writer.key())
                 .build()
                 .await?;
         let block_proof = async |index: u64, upgrade: Option<RequestUpgrade>| -> Result<_> {
@@ -335,7 +327,7 @@ async fn clear_the_only_block_a_reader_holds() -> Result<()> {
     }
     for held in 0..LENGTH {
         let mut reader = HypercoreBuilder::new(Storage::new_memory().await?)
-            .key_pair(public_key_only(&writer))
+            .key(writer.key())
             .build()
             .await?;
         let block = RequestBlock {

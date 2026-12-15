@@ -45,7 +45,7 @@ async fn make_writer_reader(data: &[&[u8]]) -> (Hypercore, Hypercore) {
     for chunk in data {
         writer.append(chunk).await.unwrap();
     }
-    let public_key = writer.key_pair().public;
+    let public_key = writer.key_pair().unwrap().public;
     let reader = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
         .key_pair(PartialKeypair {
             public: public_key,
@@ -61,7 +61,7 @@ async fn make_writer_reader(data: &[&[u8]]) -> (Hypercore, Hypercore) {
 async fn make_replica(core: &Hypercore) -> Hypercore {
     HypercoreBuilder::new(Storage::new_memory().await.unwrap())
         .key_pair(PartialKeypair {
-            public: core.key_pair().public,
+            public: core.key_pair().unwrap().public,
             secret: None,
         })
         .build()
@@ -1301,4 +1301,180 @@ async fn a_manifest_must_fit_its_key_pair_and_storage() {
         .build()
         .await
         .unwrap();
+}
+
+async fn make_key_only_reader(storage: Storage, key: [u8; 32]) -> Hypercore {
+    HypercoreBuilder::new(storage)
+        .key(key)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// The manifest travels with the core: to a reader with only the key, and from it to the next.
+#[tokio::test]
+async fn a_key_only_reader_learns_the_manifest_and_passes_it_on() {
+    let (writer, manifest) = make_manifest_writer(Storage::new_memory().await.unwrap()).await;
+    writer.append(b"hello").await.unwrap();
+
+    let reader = make_key_only_reader(Storage::new_memory().await.unwrap(), writer.key()).await;
+    assert_eq!(reader.manifest(), None);
+    assert!(reader.key_pair().is_none());
+    assert!(matches!(
+        reader.append(b"not mine").await,
+        Err(HypercoreError::NotWritable)
+    ));
+    let block = get_via_attached_replicator(&writer, &reader).await;
+    assert_eq!(block.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(reader.manifest(), Some(manifest.clone()));
+
+    let second_reader =
+        make_key_only_reader(Storage::new_memory().await.unwrap(), writer.key()).await;
+    let block = get_via_attached_replicator(&reader, &second_reader).await;
+    assert_eq!(block.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(second_reader.manifest(), Some(manifest));
+}
+
+#[tokio::test]
+async fn a_key_only_reader_replicates_a_compat_core() {
+    let (writer, _) = make_writer_reader(&[b"hello"]).await;
+    let reader = make_key_only_reader(Storage::new_memory().await.unwrap(), writer.key()).await;
+    let block = get_via_attached_replicator(&writer, &reader).await;
+    assert_eq!(block.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(reader.manifest(), writer.manifest());
+}
+
+/// Reopened before it has heard from a peer, a key-only core still has its key and can still
+/// learn the manifest; reopened after, it has the manifest.
+#[tokio::test]
+async fn a_key_only_reader_reopens_as_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = || async {
+        Storage::new_disk(&dir.path().to_path_buf(), false)
+            .await
+            .unwrap()
+    };
+    let (writer, manifest) = make_manifest_writer(Storage::new_memory().await.unwrap()).await;
+    writer.append(b"hello").await.unwrap();
+    drop(make_key_only_reader(storage().await, writer.key()).await);
+
+    let reader = HypercoreBuilder::new(storage().await)
+        .open(true)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(reader.key(), writer.key());
+    assert_eq!(reader.manifest(), None);
+    get_via_attached_replicator(&writer, &reader).await.unwrap();
+    drop(reader);
+
+    let reader = make_key_only_reader(storage().await, writer.key()).await;
+    assert_eq!(reader.manifest(), Some(manifest));
+    assert_eq!(reader.get(0).await.unwrap().as_deref(), Some(&b"hello"[..]));
+    drop(reader);
+
+    let another_key = HypercoreBuilder::new(storage().await).key([1; 32]).build();
+    assert!(another_key.await.is_err());
+}
+
+/// An upgrade of `writer`'s whole core, as a peer would send it, with `manifest`.
+async fn proof_with_manifest(
+    writer: &Hypercore,
+    manifest: Option<Manifest>,
+) -> hypercore_schema::Proof {
+    let upgrade = hypercore_schema::RequestUpgrade {
+        start: 0,
+        length: writer.info().length,
+    };
+    let proof = writer.create_proof(None, None, None, Some(upgrade)).await;
+    hypercore_schema::Proof {
+        manifest,
+        ..proof.unwrap().unwrap()
+    }
+}
+
+/// Whoever we ask for the manifest, it has to be the one the key commits to, and it is kept only
+/// if the upgrade it came with verifies.
+#[tokio::test]
+async fn a_key_only_reader_rejects_another_cores_manifest_and_signature() {
+    let (writer, manifest) = make_manifest_writer(Storage::new_memory().await.unwrap()).await;
+    writer.append(b"hello").await.unwrap();
+    let (forger, forged_manifest) =
+        make_manifest_writer(Storage::new_memory().await.unwrap()).await;
+    forger.append(b"forged").await.unwrap();
+
+    let reader = make_key_only_reader(Storage::new_memory().await.unwrap(), writer.key()).await;
+    for proof in [
+        proof_with_manifest(&forger, Some(forged_manifest)).await,
+        proof_with_manifest(&forger, Some(manifest.clone())).await,
+        proof_with_manifest(&forger, None).await,
+        proof_with_manifest(&writer, None).await,
+    ] {
+        assert!(reader.verify_and_apply_proof(proof).await.is_err());
+        assert_eq!(reader.manifest(), None);
+        assert_eq!(reader.info().length, 0);
+    }
+
+    let proof = proof_with_manifest(&writer, Some(manifest.clone())).await;
+    assert!(reader.verify_and_apply_proof(proof).await.unwrap());
+    assert_eq!(reader.manifest(), Some(manifest));
+    assert_eq!(reader.info().length, 1);
+}
+
+/// The header, manifest included, has a fixed size slot on disk. Too large a manifest must not
+/// write over what follows it.
+#[tokio::test]
+async fn a_manifest_too_large_for_the_header_is_an_error() {
+    let public = generate_signing_key().verifying_key().to_bytes();
+    let mut manifest = Manifest::default_signer(public);
+    manifest.version = 2;
+    manifest.user_data = Some(vec![0; 5000]);
+    let core = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+        .manifest(manifest)
+        .build();
+    let error = core.await.unwrap_err().to_string();
+    assert!(error.contains("too large"), "{error}");
+}
+
+/// Wherever applying the first upgrade is cut short, the core never reopens with a length it
+/// verified but without the manifest it verified that with.
+#[tokio::test]
+async fn the_manifest_is_stored_before_what_it_verified() {
+    let (writer, manifest) = make_manifest_writer(Storage::new_memory().await.unwrap()).await;
+    writer.append(b"hello").await.unwrap();
+    let proof = proof_with_manifest(&writer, Some(manifest)).await;
+
+    let mut polls_before_interruption = 0;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = || async {
+            Storage::new_disk(&dir.path().to_path_buf(), false)
+                .await
+                .unwrap()
+        };
+        let reader = make_key_only_reader(storage().await, writer.key()).await;
+        let mut applying = Box::pin(reader.verify_and_apply_proof(proof.clone()));
+        let mut finished = false;
+        for _ in 0..polls_before_interruption {
+            if futures::poll!(applying.as_mut()).is_ready() {
+                finished = true;
+                break;
+            }
+            // Let the storage operation it waits on complete.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(applying);
+        drop(reader);
+
+        let reopened = make_key_only_reader(storage().await, writer.key()).await;
+        assert!(
+            reopened.info().length == 0 || reopened.manifest().is_some(),
+            "interrupted after {polls_before_interruption} polls"
+        );
+        if finished {
+            break;
+        }
+        polls_before_interruption += 1;
+    }
+    assert!(polls_before_interruption > 1);
 }
