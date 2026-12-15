@@ -336,9 +336,21 @@ impl Hypercore {
         Ok(())
     }
 
-    /// Access the key pair.
+    /// The key pair that signs this core. Its public key is the core's [`key`](Self::key) only for
+    /// a compat core; otherwise the key is the hash of the core's manifest.
     pub fn key_pair(&self) -> PartialKeypair {
         self.inner.key_pair()
+    }
+
+    /// The core's key, which identifies it. JS `core.key`.
+    pub fn key(&self) -> [u8; 32] {
+        self.inner.key()
+    }
+
+    /// The hash of [`key`](Self::key) that peers find each other by, so the key itself is never
+    /// sent. JS `core.discoveryKey`.
+    pub fn discovery_key(&self) -> [u8; 32] {
+        hypercore_protocol::discovery_key(&self.key())
     }
 
     /// Create a proof for given request
@@ -501,8 +513,7 @@ impl Hypercore {
         let apply_lock = ininner!(self).apply_lock.clone();
         let _applying = apply_lock.lock().await;
 
-        if ininner!(self).key_pair.secret.is_some() {
-            ininner!(self).key_pair.secret = None;
+        if ininner!(self).header.key_pair.secret.is_some() {
             ininner!(self).header.key_pair.secret = None;
             // Need to flush clearing traces to make sure both oplog slots are cleared
             { ininner!(self).flush_bitfield_and_tree_and_oplog(true) }.await?;
@@ -840,7 +851,7 @@ pub(crate) mod tests {
         let clone = create_hypercore_with_data_and_key_pair(
             0,
             PartialKeypair {
-                public: { ininner!(main).key_pair.public },
+                public: { ininner!(main).header.key_pair.public },
                 secret: None,
             },
         )
