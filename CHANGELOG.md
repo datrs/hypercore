@@ -17,8 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Manifest::hash` is JS's `manifestHash`, the key of a non-compat core. `Manifest::default_signer`
   is the version 1 manifest JS hypercore 11 and corestore 7 give a core with one signer. A
   manifest its version cannot encode is an error, where JS would silently drop the fields. Checked
-  against JS hypercore 11.42.0 in `tests/js_manifest.rs`. Cores still use version 0 compat
-  manifests; signing and replicating with version 1 come next.
+  against JS hypercore 11.42.0 in `tests/js_manifest.rs`.
+* `HypercoreBuilder::manifest` makes a core whose key is its manifest's hash, as JS hypercore 11
+  and corestore 7 do by default. It signs and verifies as JS does, checked byte for byte against
+  JS hypercore 11.42.0. Given a manifest and no key pair, the core is a read-only replica. One
+  signer only: multiple signers, `allow_patch`, prologues and version 0 manifests are errors. A
+  reader must be given the manifest, as peers do not exchange manifests yet. Without a manifest,
+  cores are compat as before.
 * `Hypercore::key` and `Hypercore::discovery_key`, JS `core.key` and `core.discoveryKey`. The key
   is what identifies a core, and replication now opens channels with it rather than with
   `key_pair().public`. The two are equal for the compat cores made today, but not for a core

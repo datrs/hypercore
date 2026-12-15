@@ -5,7 +5,7 @@ use tracing::instrument;
 
 #[cfg(feature = "cache")]
 use crate::common::cache::CacheOptions;
-use crate::{Hypercore, HypercoreError, PartialKeypair, Storage, core::HypercoreOptions};
+use crate::{Hypercore, HypercoreError, Manifest, PartialKeypair, Storage, core::HypercoreOptions};
 
 /// Build CacheOptions.
 #[cfg(feature = "cache")]
@@ -69,6 +69,18 @@ impl HypercoreBuilder {
     /// Set key pair.
     pub fn key_pair(mut self, key_pair: PartialKeypair) -> Self {
         self.options.key_pair = Some(key_pair);
+        self
+    }
+
+    /// Make a core whose key is the hash of `manifest`, as JS hypercore 11 and corestore 7 do,
+    /// instead of a compat core, whose key is its signer's public key.
+    ///
+    /// The key pair must be the manifest's signer. Without one the core is read-only, a replica of
+    /// the core the manifest describes. Building fails if the storage already holds another core,
+    /// or if the manifest needs something not supported yet: only version 1 and 2 manifests with
+    /// one signer, and no `allow_patch` or `prologue`, are.
+    pub fn manifest(mut self, manifest: Manifest) -> Self {
+        self.options.manifest = Some(manifest);
         self
     }
 
