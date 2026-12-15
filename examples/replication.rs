@@ -1,4 +1,4 @@
-use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, PartialKeypair, Storage};
+use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, Storage};
 use hypercore_schema::{RequestBlock, RequestUpgrade};
 use tempfile::Builder;
 
@@ -32,7 +32,7 @@ async fn main() {
     origin_hypercore.append_batch(batch).await.unwrap();
 
     // Store the public key
-    let origin_public_key = origin_hypercore.key_pair().public;
+    let origin_key = origin_hypercore.key();
 
     // Create a peer of the origin hypercore using the public key
     let mut replicated_hypercore = HypercoreBuilder::new(
@@ -40,10 +40,7 @@ async fn main() {
             .await
             .expect("Could not create memory storage"),
     )
-    .key_pair(PartialKeypair {
-        public: origin_public_key,
-        secret: None,
-    })
+    .key(origin_key)
     .build()
     .await
     .expect("Could not create memory hypercore");
