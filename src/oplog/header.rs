@@ -11,8 +11,7 @@ use crate::{PartialKeypair, VerifyingKey, crypto::Manifest};
 pub(crate) struct Header {
     // TODO: v11 has external
     // pub(crate) external: Option<bool>,
-    // NB: This is the manifest hash in v11, right now
-    // just the public key,
+    /// The manifest's hash, or for a compat core its signer's public key.
     pub(crate) key: [u8; 32],
     pub(crate) manifest: Manifest,
     pub(crate) key_pair: PartialKeypair,
@@ -23,10 +22,21 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    /// Creates a new Header from given key pair
-    pub(crate) fn new(key_pair: PartialKeypair) -> Self {
+    /// The header of a new compat core, identified by the key pair's public key.
+    pub(crate) fn compat(key_pair: PartialKeypair) -> Self {
         let key = key_pair.public.to_bytes();
-        let manifest = Manifest::compat_signer(key);
+        Self::new(key, Manifest::compat_signer(key), key_pair)
+    }
+
+    /// The header of a new core identified by the hash of `manifest`.
+    pub(crate) fn with_manifest(
+        manifest: Manifest,
+        key_pair: PartialKeypair,
+    ) -> Result<Self, EncodingError> {
+        Ok(Self::new(manifest.hash()?, manifest, key_pair))
+    }
+
+    fn new(key: [u8; 32], manifest: Manifest, key_pair: PartialKeypair) -> Self {
         Self {
             key,
             manifest,
@@ -38,24 +48,6 @@ impl Header {
                 contiguous_length: 0,
             },
         }
-        // Javascript side, initial header
-        // header = {
-        //    external: null,
-        //    key: opts.key || (compat ? manifest.signer.publicKey : manifestHash(manifest)),
-        //    manifest,
-        //    keyPair,
-        //    userData: [],
-        //    tree: {
-        //      fork: 0,
-        //      length: 0,
-        //      rootHash: null,
-        //      signature: null
-        //    },
-        //    hints: {
-        //      reorgs: [],
-        //      contiguousLength: 0
-        //    }
-        //  }
     }
 }
 
@@ -331,7 +323,7 @@ mod tests {
             public: signing_key.verifying_key(),
             secret: Some(signing_key),
         };
-        let header = Header::new(signing_key);
+        let header = Header::compat(signing_key);
         let encoded = to_encoded_bytes!(&header);
         let ((dec_header,), rest) = map_decode!(&encoded, [Header]);
         assert!(rest.is_empty());
