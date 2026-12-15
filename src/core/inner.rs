@@ -32,8 +32,8 @@ pub(crate) struct HypercoreInnerInner {
     pub(crate) bitfield: Bitfield,
     pub(crate) skip_flush_count: u8,
     pub(crate) header: Header,
-    /// Signs and verifies by the header's key and manifest, which never change.
-    pub(crate) verifier: Verifier,
+    /// Signs and verifies by the header's key and manifest. Missing until the manifest is known.
+    pub(crate) verifier: Option<Verifier>,
     pub(crate) events: crate::replication::events::Events,
     /// Held by a [`VerifyAndApplyProofFuture`] from checking that its verified changeset still
     /// applies until it is committed, so two proofs (say, the same upgrade from two peers)
@@ -43,12 +43,22 @@ pub(crate) struct HypercoreInnerInner {
     pub(crate) apply_lock: Arc<futures::lock::Mutex<()>>,
 }
 
-/// The header a new core starts with: compat unless `manifest` is given. With a `manifest` and no
-/// `key_pair` the core is read-only.
+/// The header a new core starts with: a replica that knows nothing but its `key` if given,
+/// otherwise compat unless `manifest` is given. With a `manifest` and no `key_pair` the core is
+/// read-only.
 fn new_header(
+    key: Option<[u8; 32]>,
     key_pair: Option<PartialKeypair>,
     manifest: Option<Manifest>,
 ) -> Result<Header, HypercoreError> {
+    if let Some(key) = key {
+        if key_pair.is_some() || manifest.is_some() {
+            return Err(HypercoreError::BadArgument {
+                context: "A key can not be used together with a key pair or manifest".to_string(),
+            });
+        }
+        return Ok(Header::from_key(key));
+    }
     let Some(manifest) = manifest else {
         return Ok(Header::compat(key_pair.unwrap_or_else(|| {
             let signing_key = generate_signing_key();
@@ -71,23 +81,30 @@ fn new_header(
     Ok(Header::with_manifest(manifest, key_pair)?)
 }
 
+/// A manifest that a peer supplied for a core made from just its key.
+#[derive(Debug)]
+pub(crate) struct LearnedManifest {
+    manifest: Manifest,
+    verifier: Verifier,
+}
+
 impl HypercoreInnerInner {
     pub(crate) async fn new(
         storage: Storage,
         options: HypercoreOptions,
     ) -> Result<Self, HypercoreError> {
-        let key_given_by_manifest = options.manifest.as_ref().map(Manifest::hash).transpose()?;
+        let must_store_requested_core = options.key.is_some() || options.manifest.is_some();
         let new_header = if options.open {
-            if options.key_pair.is_some() || options.manifest.is_some() {
+            if must_store_requested_core || options.key_pair.is_some() {
                 return Err(HypercoreError::BadArgument {
-                    context:
-                        "Key pair or manifest can not be used when building an openable hypercore"
-                            .to_string(),
+                    context: "Key, key pair or manifest can not be used when building an \
+                              openable hypercore"
+                        .to_string(),
                 });
             }
             None
         } else {
-            Some(new_header(options.key_pair, options.manifest)?)
+            Some(new_header(options.key, options.key_pair, options.manifest)?)
         };
 
         // Open/create oplog
@@ -106,12 +123,16 @@ impl HypercoreInnerInner {
             }
         };
         let header = &oplog_open_outcome.header;
-        if key_given_by_manifest.is_some_and(|key| key != header.key) {
+        if must_store_requested_core && new_header.is_some_and(|new| new.key != header.key) {
             return Err(HypercoreError::BadArgument {
-                context: "Another hypercore than the manifest's is stored here".to_string(),
+                context: "Another hypercore than the requested one is stored here".to_string(),
             });
         }
-        let verifier = Verifier::new(&header.key, &header.manifest)?;
+        let verifier = header
+            .manifest
+            .as_ref()
+            .map(|manifest| Verifier::new(&header.key, manifest))
+            .transpose()?;
         storage
             .flush_infos(Vec::from(oplog_open_outcome.infos_to_flush))
             .await?;
@@ -243,12 +264,43 @@ impl HypercoreInnerInner {
             byte_length: self.tree.byte_length,
             contiguous_length: self.header.hints.contiguous_length,
             fork: self.tree.fork,
-            writeable: self.header.key_pair.secret.is_some(),
+            writeable: self
+                .key_pair()
+                .is_some_and(|key_pair| key_pair.secret.is_some()),
         }
     }
 
-    pub(crate) fn key_pair(&self) -> &PartialKeypair {
-        &self.header.key_pair
+    pub(crate) fn key_pair(&self) -> Option<&PartialKeypair> {
+        self.header.key_pair.as_ref()
+    }
+
+    /// What `proof` says about a core whose manifest is not known yet. A peer that sends an
+    /// upgrade without a manifest has a compat core, as in JS.
+    ///
+    /// The manifest belongs to this core: its hash, or its signer, is the core's key. Without one
+    /// from the peer that the core is compat is only a guess, right if the upgrade's signature
+    /// verifies.
+    fn manifest_from_proof(
+        &self,
+        proof: &Proof,
+    ) -> Result<Option<LearnedManifest>, HypercoreError> {
+        if self.verifier.is_some() {
+            return Ok(None);
+        }
+        let manifest = match &proof.manifest {
+            Some(manifest) => manifest.clone(),
+            None if proof.upgrade.is_some() => Manifest::compat_signer(self.header.key),
+            None => return Ok(None),
+        };
+        let verifier = Verifier::new(&self.header.key, &manifest)?;
+        Ok(Some(LearnedManifest { manifest, verifier }))
+    }
+
+    /// Keep a manifest learned from a verified proof, and write it to storage.
+    fn set_manifest(&mut self, learned: LearnedManifest) -> BoxFuture<Result<(), HypercoreError>> {
+        self.header.manifest = Some(learned.manifest);
+        self.verifier = Some(learned.verifier);
+        self.flush_bitfield_and_tree_and_oplog(false)
     }
 
     /// The core's key: the signer's public key for a compat core, the manifest hash otherwise.
@@ -441,8 +493,17 @@ impl HypercoreInner {
     pub(crate) fn info(&self) -> Info {
         self.inner.lock().unwrap().info()
     }
-    pub(crate) fn key_pair(&self) -> PartialKeypair {
-        self.inner.lock().unwrap().key_pair().clone()
+    pub(crate) fn key_pair(&self) -> Option<PartialKeypair> {
+        self.inner.lock().unwrap().key_pair().cloned()
+    }
+    pub(crate) fn manifest(&self) -> Option<Manifest> {
+        self.inner.lock().unwrap().header.manifest.clone()
+    }
+    /// The manifest, if peers need it to verify this core. For a compat core its key is enough.
+    pub(crate) fn manifest_needed_by_peers(&self) -> Option<Manifest> {
+        let inner = self.inner.lock().unwrap();
+        let manifest = inner.header.manifest.as_ref()?;
+        (!manifest.is_compat(&inner.header.key)).then(|| manifest.clone())
     }
     pub(crate) fn key(&self) -> [u8; 32] {
         self.inner.lock().unwrap().key()
@@ -597,14 +658,6 @@ impl HypercoreInner {
             .flush_bitfield_and_tree_and_oplog(clear_traces)
     }
 
-    pub(crate) fn verify_proof(&self, proof: Proof) -> VerifyProofFuture {
-        VerifyProofFuture {
-            inner: self.inner.clone(),
-            proof,
-            infos: None,
-            pending_read: None,
-        }
-    }
     pub(crate) fn missing_nodes_from_merkle_tree_index(
         &self,
         merkle_tree_index: u64,
@@ -626,6 +679,8 @@ impl HypercoreInner {
             verify_fut: None,
             apply_lock_fut: None,
             _apply_guard: None,
+            learned_manifest: None,
+            flush_manifest_fut: None,
             byte_offset_infos: Vec::new(),
             byte_offset_read_fut: None,
             flush_block_fut: None,
@@ -1096,7 +1151,7 @@ pub(crate) struct VerifyProofFuture {
 }
 
 impl Future for VerifyProofFuture {
-    type Output = Result<MerkleTreeChangeset, HypercoreError>;
+    type Output = Result<(MerkleTreeChangeset, Option<LearnedManifest>), HypercoreError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -1118,10 +1173,22 @@ impl Future for VerifyProofFuture {
             // Phase 2: call tree.verify_proof synchronously under the lock.
             let result = {
                 let inner = this.inner.lock().unwrap();
-                let infos_opt = this.infos.as_deref();
+                let learned_manifest = match inner.manifest_from_proof(&this.proof) {
+                    Ok(learned_manifest) => learned_manifest,
+                    Err(e) => return Poll::Ready(Err(e)),
+                };
+                let learned_verifier = learned_manifest.as_ref().map(|learned| &learned.verifier);
                 inner
                     .tree
-                    .verify_proof(&this.proof, &inner.verifier, infos_opt)
+                    .verify_proof(
+                        &this.proof,
+                        inner.verifier.as_ref().or(learned_verifier),
+                        this.infos.as_deref(),
+                    )
+                    .map(|verified| match verified {
+                        Either::Right(changeset) => Either::Right((changeset, learned_manifest)),
+                        Either::Left(instructions) => Either::Left(instructions),
+                    })
                 // Lock is dropped here.
             };
 
@@ -1244,6 +1311,10 @@ pub(crate) struct VerifyAndApplyProofFuture {
     apply_lock_fut: Option<futures::lock::OwnedMutexLockFuture<()>>,
     /// Held until this future completes or is dropped.
     _apply_guard: Option<futures::lock::OwnedMutexGuard<()>>,
+    /// The core's manifest, if it was not known before this proof
+    learned_manifest: Option<LearnedManifest>,
+    // Phase 1c: store `learned_manifest`, before anything verified with it
+    flush_manifest_fut: Option<BoxFuture<Result<(), HypercoreError>>>,
     // Phase 2: read nodes for byte_offset_in_changeset (only if proof.block is Some)
     byte_offset_infos: Vec<StoreInfo>,
     byte_offset_read_fut: Option<BoxFuture<Result<Vec<StoreInfo>, HypercoreError>>>,
@@ -1278,6 +1349,57 @@ impl VerifyAndApplyProofFuture {
             (storage, infos_to_flush)
         };
         Ok(storage.flush_infos(Vec::from(infos)))
+    }
+
+    /// Start on the first write of the verified changeset: its block's data if it has a block,
+    /// otherwise its oplog entry.
+    fn start_applying(&mut self) -> Result<(), HypercoreError> {
+        if let Some(block) = self.proof.block.as_ref() {
+            let changeset = self.changeset.as_ref().unwrap();
+            let next = {
+                let inner = self.inner.lock().unwrap();
+                match inner
+                    .tree
+                    .byte_offset_in_changeset(block.index, changeset, None)
+                {
+                    Err(e) => return Err(e),
+                    Ok(Either::Right(byte_offset)) => {
+                        let info = inner.block_store.put(&block.value, byte_offset);
+                        let storage = inner.storage.clone();
+                        drop(inner);
+                        let bu = BitfieldUpdate {
+                            drop: false,
+                            start: block.index,
+                            length: 1,
+                        };
+                        Either::Right((storage.flush_info(info), bu))
+                    }
+                    Ok(Either::Left(instructions)) => {
+                        let storage = inner.storage.clone();
+                        drop(inner);
+                        Either::Left(storage.read_infos_to_vec(Vec::from(instructions)))
+                    }
+                }
+            };
+            match next {
+                Either::Right((flush_fut, bu)) => {
+                    self.bitfield_update = Some(bu);
+                    self.flush_block_fut = Some(flush_fut);
+                }
+                Either::Left(read_fut) => {
+                    self.byte_offset_read_fut = Some(read_fut);
+                }
+            }
+        } else {
+            // No block — skip straight to oplog flush.
+            self.flush_oplog_fut = Some(Self::start_flush_oplog(
+                &self.inner,
+                self.changeset.as_ref().unwrap(),
+                &mut self.pending_header,
+                &self.bitfield_update,
+            )?);
+        }
+        Ok(())
     }
 
     fn emit_events(
@@ -1422,6 +1544,21 @@ impl Future for VerifyAndApplyProofFuture {
                 }
             }
 
+            // Phase 1c: store the manifest learned from this proof.
+            if let Some(fut) = this.flush_manifest_fut.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {
+                        this.flush_manifest_fut = None;
+                        if let Err(e) = this.start_applying() {
+                            return Poll::Ready(Err(e));
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // Phase 1b: take the apply lock, then check the verified changeset still applies.
             // Another proof may have been applied since this one was verified (the same
             // upgrade from a second peer, typically). Then this one no longer applies, which is
@@ -1439,56 +1576,12 @@ impl Future for VerifyAndApplyProofFuture {
                             }
                         }
 
-                        if let Some(block) = this.proof.block.as_ref() {
-                            let changeset = this.changeset.as_ref().unwrap();
-                            let next = {
-                                let inner = this.inner.lock().unwrap();
-                                match inner.tree.byte_offset_in_changeset(
-                                    block.index,
-                                    changeset,
-                                    None,
-                                ) {
-                                    Err(e) => return Poll::Ready(Err(e)),
-                                    Ok(Either::Right(byte_offset)) => {
-                                        let info = inner.block_store.put(&block.value, byte_offset);
-                                        let storage = inner.storage.clone();
-                                        drop(inner);
-                                        let bu = BitfieldUpdate {
-                                            drop: false,
-                                            start: block.index,
-                                            length: 1,
-                                        };
-                                        Either::Right((storage.flush_info(info), bu))
-                                    }
-                                    Ok(Either::Left(instructions)) => {
-                                        let storage = inner.storage.clone();
-                                        drop(inner);
-                                        Either::Left(
-                                            storage.read_infos_to_vec(Vec::from(instructions)),
-                                        )
-                                    }
-                                }
-                            };
-                            match next {
-                                Either::Right((flush_fut, bu)) => {
-                                    this.bitfield_update = Some(bu);
-                                    this.flush_block_fut = Some(flush_fut);
-                                }
-                                Either::Left(read_fut) => {
-                                    this.byte_offset_read_fut = Some(read_fut);
-                                }
-                            }
-                        } else {
-                            // No block — skip straight to oplog flush.
-                            match Self::start_flush_oplog(
-                                &this.inner,
-                                this.changeset.as_ref().unwrap(),
-                                &mut this.pending_header,
-                                &this.bitfield_update,
-                            ) {
-                                Err(e) => return Poll::Ready(Err(e)),
-                                Ok(fut) => this.flush_oplog_fut = Some(fut),
-                            }
+                        if let Some(learned_manifest) = this.learned_manifest.take() {
+                            let flush_fut =
+                                this.inner.lock().unwrap().set_manifest(learned_manifest);
+                            this.flush_manifest_fut = Some(flush_fut);
+                        } else if let Err(e) = this.start_applying() {
+                            return Poll::Ready(Err(e));
                         }
                         continue;
                     }
@@ -1500,8 +1593,9 @@ impl Future for VerifyAndApplyProofFuture {
                 match Pin::new(fut).poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(changeset)) => {
+                    Poll::Ready(Ok((changeset, learned_manifest))) => {
                         this.verify_fut = None;
+                        this.learned_manifest = learned_manifest;
                         this.changeset = Some(changeset);
                         let apply_lock = this.inner.lock().unwrap().apply_lock.clone();
                         this.apply_lock_fut = Some(apply_lock.lock_owned());

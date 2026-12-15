@@ -525,7 +525,7 @@ impl MerkleTree {
     pub(crate) fn verify_proof(
         &self,
         proof: &Proof,
-        verifier: &Verifier,
+        verifier: Option<&Verifier>,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, MerkleTreeChangeset>, HypercoreError> {
         let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
@@ -1419,7 +1419,7 @@ fn verify_upgrade(
     fork: u64,
     upgrade: &DataUpgrade,
     block_root: Option<&Node>,
-    verifier: &Verifier,
+    verifier: Option<&Verifier>,
     changeset: &mut MerkleTreeChangeset,
 ) -> Result<bool, HypercoreError> {
     let mut q = if let Some(block_root) = block_root {
@@ -1477,6 +1477,9 @@ fn verify_upgrade(
         iter.sibling();
     }
     changeset.fork = fork;
+    let verifier = verifier.ok_or_else(|| HypercoreError::InvalidOperation {
+        context: "Can not verify an upgrade without the core's manifest".to_string(),
+    })?;
     changeset.verify_and_set_signature(&upgrade.signature, verifier)?;
     Ok(q.extra.is_none())
 }

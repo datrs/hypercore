@@ -92,7 +92,7 @@ Replication works by creating proofs in a source hypercore and verifying/applyin
 
 ### Key Modules
 
-- **crypto/**: Cryptographic operations (signing, verification, hashing) using ed25519-dalek and blake2; `manifest.rs` holds `Manifest` and its encoding, `verifier.rs` signs and verifies tree heads by a core's key and manifest
+- **crypto/**: Cryptographic operations (signing, verification, hashing) using ed25519-dalek and blake2; `Manifest` itself is in `hypercore_schema`, `verifier.rs` signs and verifies tree heads by a core's key and manifest
 - **builder.rs**: Fluent API for constructing Hypercore instances
 - **common/**: Shared types including error types, store definitions, and internal utilities
 
@@ -120,7 +120,7 @@ Tests are organized in:
 - `tests/core.rs`: Core functionality tests
 - `tests/model.rs`: Property-based tests using `proptest`
 - `tests/js_interop.rs`: Javascript interoperability verification (on-disk format)
-- `tests/js_replication.rs`: live replication against JS hypercore over TCP, many scenarios
+- `tests/js_replication.rs`: live replication against JS hypercore 10 and 11 over TCP, many scenarios
 - `tests/js_manifest.rs`: manifest encoding, hashing and core signatures against JS hypercore 11
 - `tests/common/`: Shared test utilities
 - `tests/js/`: Javascript test harness code

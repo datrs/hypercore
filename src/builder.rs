@@ -72,6 +72,16 @@ impl HypercoreBuilder {
         self
     }
 
+    /// Make a read-only replica of the core with this key, whichever kind of core it is. Whatever
+    /// else is needed to verify it comes from the peers it replicates with. JS
+    /// `new Hypercore(storage, key)`.
+    ///
+    /// Building fails if the storage already holds another core.
+    pub fn key(mut self, key: [u8; 32]) -> Self {
+        self.options.key = Some(key);
+        self
+    }
+
     /// Make a core whose key is the hash of `manifest`, as JS hypercore 11 and corestore 7 do,
     /// instead of a compat core, whose key is its signer's public key.
     ///

@@ -366,8 +366,17 @@ impl Oplog {
             }
         }
 
-        let mut size = LEADER_SIZE + header.encoded_size()?;
-        size += header.encoded_size()?;
+        let header_size = header.encoded_size()?;
+        if LEADER_SIZE + header_size > HEADER_SIZE {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "The oplog header is {header_size} bytes, too large for its {HEADER_SIZE} \
+                     byte slot. Its manifest is most likely too large"
+                ),
+            });
+        }
+        // JS reserves twice what the header needs.
+        let mut size = (LEADER_SIZE + 2 * header_size).min(HEADER_SIZE);
 
         // If clearing, lets add zeros to the end
         if clear_traces {
