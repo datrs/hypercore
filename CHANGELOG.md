@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   manifest its version cannot encode is an error, where JS would silently drop the fields. Checked
   against JS hypercore 11.42.0 in `tests/js_manifest.rs`. Cores still use version 0 compat
   manifests; signing and replicating with version 1 come next.
+* `Hypercore::key` and `Hypercore::discovery_key`, JS `core.key` and `core.discoveryKey`. The key
+  is what identifies a core, and replication now opens channels with it rather than with
+  `key_pair().public`. The two are equal for the compat cores made today, but not for a core
+  whose key is its manifest hash.
 
 ### Changed
 

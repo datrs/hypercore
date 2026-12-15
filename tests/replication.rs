@@ -1166,7 +1166,7 @@ async fn blocks_being_stored_are_not_requested_again() {
         .unwrap();
     let reader = HypercoreBuilder::new(reader_storage)
         .key_pair(PartialKeypair {
-            public: writer.key_pair().public,
+            public: writer.key_pair().unwrap().public,
             secret: None,
         })
         .build()

@@ -331,6 +331,22 @@ async fn a_js_writer_replicates_to_a_rust_reader_rust_initiating() -> Result<()>
     js_writer_to_rust_reader(Initiator::Rust).await
 }
 
+/// A reader built from the writer's public key has the core key and discovery key JS gives the
+/// core. Both are the public key's for a compat core.
+#[tokio::test]
+async fn a_rust_reader_has_the_key_and_discovery_key_js_gives_the_core() -> Result<()> {
+    let mut js = JsPeer::writer().await?;
+    let reader = rust_reader(js.key().await?).await?;
+    let js_key = js.text("output(core.key.toString('hex'))").await?;
+    let js_discovery_key = js.text("output(core.discoveryKey.toString('hex'))").await?;
+    assert_eq!(data_encoding::HEXLOWER.encode(&reader.key()), js_key);
+    assert_eq!(
+        data_encoding::HEXLOWER.encode(&reader.discovery_key()),
+        js_discovery_key
+    );
+    js.stop().await
+}
+
 /// Blocks the Rust writer appends while connected reach the JS reader as they are written.
 #[tokio::test]
 async fn rust_appends_reach_a_connected_js_reader() -> Result<()> {
