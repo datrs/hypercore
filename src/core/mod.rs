@@ -156,6 +156,10 @@ impl Hypercore {
         if batch.as_ref().is_empty() {
             return Ok(self.inner.append_outcome());
         }
+        // Another change made before this one is committed would write to the same places.
+        let apply_lock = ininner!(self).apply_lock.clone();
+        let _applying = apply_lock.lock().await;
+
         // Create a changeset for the tree
         let mut changeset = ininner!(self).tree.changeset();
         let mut batch_length: usize = 0;

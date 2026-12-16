@@ -174,3 +174,33 @@ async fn an_append_is_not_blocked_by_a_disk_read_polled_once_and_abandoned() -> 
     assert_eq!(paused_get.await?, Some(b"first".to_vec()));
     Ok(())
 }
+
+/// On disk, where an append pauses part way for the others to run. Each one's data used to be
+/// written to the same place, leaving a block that does not match the tree.
+#[tokio::test]
+async fn appends_at_the_same_time_queue() -> Result<()> {
+    let dir = Builder::new().prefix("appends_queue").tempdir()?;
+    let path = dir.path().to_path_buf();
+    let core = HypercoreBuilder::new(Storage::new_disk(&path, true).await?)
+        .build()
+        .await?;
+    let blocks: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i; 10]).collect();
+    let outcomes = futures::future::join_all(blocks.iter().map(|block| core.append(block))).await;
+    for outcome in outcomes {
+        outcome?;
+    }
+    drop(core);
+
+    let core = HypercoreBuilder::new(Storage::new_disk(&path, false).await?)
+        .open(true)
+        .build()
+        .await?;
+    assert_eq!(core.info().length, 20);
+    let mut stored = vec![];
+    for index in 0..20 {
+        stored.push(core.get(index).await?.expect("the block is stored"));
+    }
+    stored.sort();
+    assert_eq!(stored, blocks);
+    Ok(())
+}

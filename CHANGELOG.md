@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+* Appends at the same time, through clones of a core, queue, as in JS. On disk they used to write
+  to the same place: one succeeded and the rest failed, but the block stored could be one of the
+  failed ones, no longer matching the core's tree.
 * A core that had received blocks by replication could not be reopened from disk
   (`Compact encoding failed, out of bounds`). Oplog entries decoded their tree upgrade and
   bitfield update from the tree-nodes flag bit instead of their own, so entries with tree nodes

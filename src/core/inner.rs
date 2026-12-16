@@ -38,7 +38,8 @@ pub(crate) struct HypercoreInnerInner {
     /// Held by a [`VerifyAndApplyProofFuture`] from checking that its verified changeset still
     /// applies until it is committed, so two proofs (say, the same upgrade from two peers)
     /// can't both pass the check and then collide at commit after writing the oplog. JS's
-    /// `_verifyExclusive` holds `core._mutex` the same way.
+    /// `_verifyExclusive` holds `core._mutex` the same way. Held by each append throughout, as JS's
+    /// `append` does, so appends at the same time queue.
     pub(crate) apply_lock: Arc<futures::lock::Mutex<()>>,
 }
 
