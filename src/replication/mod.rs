@@ -9,7 +9,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -38,7 +38,7 @@ use hypercore_schema::{RequestBlock, RequestSeek, RequestUpgrade};
 
 pub use download::{Download, DownloadDoneFuture, DownloadRange};
 pub use events::Event;
-pub use update::{UpdateFuture, UpdateOptions};
+pub use update::{PeerBlockCount, UpdateFuture, UpdateOptions};
 
 use async_broadcast::Receiver;
 
@@ -146,6 +146,7 @@ fn block_index_of_request_id(request_id: u64) -> Option<u64> {
 
 /// Which blocks a remote peer says it has. Stored as a set of ranges, because peers announce
 /// what they have as contiguous runs, so this stays small even for long cores.
+#[derive(Debug)]
 struct RemoteBitfield(RangeSetBlaze<u64>);
 
 impl RemoteBitfield {
@@ -163,6 +164,17 @@ impl RemoteBitfield {
             .ranges()
             .find(|range| *range.end() >= index)
             .map(|range| (*range.start()).max(index))
+    }
+
+    fn count_in(&self, blocks: &std::ops::Range<u64>) -> u64 {
+        self.0
+            .ranges()
+            .map(|run| {
+                let start = blocks.start.max(*run.start());
+                let end = blocks.end.min(run.end().saturating_add(1));
+                end.saturating_sub(start)
+            })
+            .sum()
     }
 
     fn set_range(&mut self, start: u64, length: u64, value: bool) {
@@ -215,6 +227,7 @@ pub(crate) struct PeerSyncState {
     length_acked: AtomicU64,
     /// An upgrade [`Request`] is on the wire and its [`Data`] has not been applied yet.
     upgrade_inflight: AtomicBool,
+    remote_bitfield: Mutex<RemoteBitfield>,
 }
 
 impl Default for PeerSyncState {
@@ -228,6 +241,7 @@ impl Default for PeerSyncState {
             remote_can_upgrade: AtomicBool::default(),
             length_acked: AtomicU64::default(),
             upgrade_inflight: AtomicBool::default(),
+            remote_bitfield: Mutex::new(RemoteBitfield::new()),
         }
     }
 }
@@ -241,13 +255,16 @@ impl PeerSyncState {
         length_acked / set_length_acked: u64,
         upgrade_inflight / set_upgrade_inflight: bool,
     }
+
+    fn remote_bitfield(&self) -> MutexGuard<'_, RemoteBitfield> {
+        self.remote_bitfield.lock().unwrap()
+    }
 }
 
 // ── PeerState ──────────────────────────────────────────────────────────────────
 
 struct PeerState {
     can_upgrade: bool,
-    remote_bitfield: RemoteBitfield,
     remote_uploading: bool,
     remote_downloading: bool,
     /// The peer can send us the core's manifest.
@@ -260,7 +277,6 @@ impl Default for PeerState {
     fn default() -> Self {
         Self {
             can_upgrade: true,
-            remote_bitfield: RemoteBitfield::new(),
             remote_uploading: true,
             remote_downloading: true,
             remote_has_manifest: false,
@@ -424,7 +440,7 @@ impl ChannelState {
             match Pin::new(fut).poll(cx) {
                 Poll::Ready(Ok(nodes)) => {
                     self.pending_missing_nodes = None;
-                    if !self.state.remote_bitfield.get(index)
+                    if !self.state.shared.remote_bitfield().get(index)
                         || self.state.shared.remote_length() <= index
                     {
                         self.release_block_request(index, inner);
@@ -608,7 +624,10 @@ impl ChannelState {
                 length,
                 drop,
             }) => {
-                self.state.remote_bitfield.set_range(start, length, !drop);
+                self.state
+                    .shared
+                    .remote_bitfield()
+                    .set_range(start, length, !drop);
             }
             Message::NoData(NoData { request }) => self.on_no_data(request, inner),
             _ => {}
@@ -837,7 +856,12 @@ impl ChannelState {
                 if missing >= end {
                     break;
                 }
-                let Some(peer_has) = self.state.remote_bitfield.first_at_or_after(missing) else {
+                let Some(peer_has) = self
+                    .state
+                    .shared
+                    .remote_bitfield()
+                    .first_at_or_after(missing)
+                else {
                     break;
                 };
                 if peer_has != missing {
@@ -945,7 +969,7 @@ impl ChannelState {
         match event {
             events::Event::Get(evt) => {
                 if self.state.shared.remote_length() > evt.index
-                    && self.state.remote_bitfield.get(evt.index)
+                    && self.state.shared.remote_bitfield().get(evt.index)
                 {
                     self.pending_request_indices.push_back(evt.index);
                 }
