@@ -7,7 +7,7 @@ use tracing::instrument;
 #[cfg(feature = "cache")]
 use crate::common::cache::CacheOptions;
 use crate::{
-    common::{BitfieldUpdate, HypercoreError, StoreInfo},
+    common::{BitfieldUpdate, HypercoreError},
     core::inner::HypercoreInnerInner,
     crypto::PartialKeypair,
     storage::Storage,
@@ -148,6 +148,10 @@ impl Hypercore {
         &self,
         batch: B,
     ) -> Result<AppendOutcome, HypercoreError> {
+        // Another change made before this one is committed would write to the same places.
+        let apply_lock = ininner!(self).apply_lock.clone();
+        let _applying = apply_lock.lock().await;
+
         let secret_key = match self.inner.key_pair().secret {
             Some(key) => key,
             None => return Err(HypercoreError::NotWritable),
@@ -156,6 +160,7 @@ impl Hypercore {
         if batch.as_ref().is_empty() {
             return Ok(self.inner.append_outcome());
         }
+
         // Create a changeset for the tree
         let mut changeset = ininner!(self).tree.changeset();
         let mut batch_length: usize = 0;
@@ -267,12 +272,20 @@ impl Hypercore {
     }
 
     /// Clear data for entries between start and end (exclusive) indexes.
+    ///
+    /// Waits for changes already being made, including a block that a replicator is storing. So if
+    /// this core is replicating, keep polling its replicator while awaiting this.
     #[instrument(err, skip(self))]
     pub async fn clear(&mut self, start: u64, end: u64) -> Result<(), HypercoreError> {
         if start >= end {
             // NB: This is what javascript does, so we mimic that here
             return Ok(());
         }
+        // A block being stored at the same time is not in the bitfield yet, so the hole punched
+        // below could include it.
+        let apply_lock = ininner!(self).apply_lock.clone();
+        let _applying = apply_lock.lock().await;
+
         // Write to oplog
         let infos_to_flush = ininner!(self).oplog.clear(start, end)?;
         {
@@ -302,33 +315,14 @@ impl Hypercore {
             ininner!(self).tree.length
         };
 
-        // Find byte offset for first value
-        let mut infos: Vec<StoreInfo> = Vec::new();
-        let clear_offset = match { ininner!(self).tree.byte_offset(start, None)? } {
-            Either::Right(value) => value,
-            Either::Left(instructions) => {
-                let new_infos = {
-                    ininner!(self)
-                        .storage
-                        .read_infos_to_vec(Vec::from(instructions))
-                }
-                .await?;
-                infos.extend(new_infos);
-                match ininner!(self).tree.byte_offset(start, Some(&infos))? {
-                    Either::Right(value) => value,
-                    Either::Left(_) => {
-                        return Err(HypercoreError::InvalidOperation {
-                            context: format!("Could not read offset for index {start} from tree"),
-                        });
-                    }
-                }
-            }
-        };
+        if start >= end {
+            return Ok(());
+        }
 
-        // Find byte range for last value
-        let last_byte_range = self.inner.byte_range(end - 1, infos).await?;
-
-        let clear_length = (last_byte_range.index + last_byte_range.length) - clear_offset;
+        // The end is found from the block after the hole, as a replica may not have the tree nodes
+        // of the blocks in it.
+        let clear_offset = self.inner.byte_offset(start).await?;
+        let clear_length = self.inner.byte_offset(end).await? - clear_offset;
 
         // Clear blocks
         let info_to_flush = ininner!(self).block_store.clear(clear_offset, clear_length);
@@ -503,6 +497,10 @@ impl Hypercore {
     /// been stored.
     #[instrument(err, skip_all)]
     pub async fn make_read_only(&mut self) -> Result<bool, HypercoreError> {
+        // An append under way would put the secret key back with its header.
+        let apply_lock = ininner!(self).apply_lock.clone();
+        let _applying = apply_lock.lock().await;
+
         if ininner!(self).key_pair.secret.is_some() {
             ininner!(self).key_pair.secret = None;
             ininner!(self).header.key_pair.secret = None;
