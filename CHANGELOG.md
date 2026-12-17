@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+* `Hypercore::peer_block_counts`: how many blocks of a range each peer has, to show how far each is
+  with a download.
 * Hypercore 11 manifests, public: `Manifest`, `ManifestSigner`, `Prologue` and
   `DEFAULT_NAMESPACE`. `Manifest` encodes and decodes every manifest version JS hypercore 11 does
   (0, 1 and 2, with multiple signers, `allow_patch`, `prologue`, `linked` and `user_data`), and

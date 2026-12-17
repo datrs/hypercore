@@ -1478,3 +1478,44 @@ async fn the_manifest_is_stored_before_what_it_verified() {
     }
     assert!(polls_before_interruption > 1);
 }
+
+/// Poll `condition` every few milliseconds until it holds, for up to 5 seconds.
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+}
+
+/// A writer follows how much of a range each reader has, by what the readers announce.
+#[tokio::test]
+async fn peer_block_counts_follow_a_download() {
+    let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
+    assert!(writer.peer_block_counts(0..10).is_empty());
+
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_replication = tokio::spawn(writer.replicate(writer_stream));
+    let reader_replication = tokio::spawn(reader.replicate(reader_stream));
+    let counts = |range| -> Vec<u64> {
+        let counts = writer.peer_block_counts(range);
+        counts.iter().map(|peer| peer.block_count).collect()
+    };
+    wait_until("the reader is connected", || counts(0..10) == [0]).await;
+
+    let first_blocks = reader.download(2..6);
+    download_done_within_5s(&first_blocks).await;
+    wait_until("the reader has 4 blocks", || counts(0..10) == [4]).await;
+    assert_eq!(counts(0..4), [2]);
+    assert_eq!(counts(5..5), [0]);
+
+    let all_blocks = reader.download(0..10);
+    download_done_within_5s(&all_blocks).await;
+    wait_until("the reader has everything", || counts(0..10) == [10]).await;
+
+    reader_replication.abort();
+    wait_until("the reader is gone", || counts(0..10).is_empty()).await;
+    writer_replication.abort();
+}

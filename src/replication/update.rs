@@ -253,6 +253,28 @@ impl Hypercore {
     pub fn peer_count(&self) -> usize {
         self.inner.peers().len()
     }
+
+    /// How many of `blocks` each peer replicating this core says it has, such as to show how far
+    /// each is with downloading them. Nothing says when this changes, so ask again now and then.
+    pub fn peer_block_counts(&self, blocks: std::ops::Range<u64>) -> Vec<PeerBlockCount> {
+        self.inner
+            .peers()
+            .iter()
+            .map(|peer| PeerBlockCount {
+                peer_id: peer.peer_id,
+                block_count: peer.remote_bitfield().count_in(&blocks),
+            })
+            .collect()
+    }
+}
+
+/// How many blocks of a range a peer has, from [`Hypercore::peer_block_counts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerBlockCount {
+    /// Tells peers apart. A peer that reconnects gets another.
+    pub peer_id: u64,
+    /// How many of the blocks it has.
+    pub block_count: u64,
 }
 
 #[cfg(test)]
