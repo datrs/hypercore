@@ -373,38 +373,7 @@ impl ChannelState {
 
         // ── Initial sync ───────────────────────────────────────────────────────
         if !self.synced {
-            let info = inner.info();
-            let remote_length = if info.fork == self.state.shared.remote_fork() {
-                self.state.shared.remote_length()
-            } else {
-                0
-            };
-            let mut msgs = vec![Message::Synchronize(Synchronize {
-                fork: info.fork,
-                length: info.length,
-                remote_length,
-                can_upgrade: self.state.can_upgrade,
-                uploading: true,
-                downloading: true,
-            })];
-            // Every run of blocks we hold, not just the contiguous prefix: a reader that has
-            // streamed part of a feed can serve those blocks to peers that connect later. (JS
-            // sends the prefix and answers `Want` with bitfield pages; Rust handles neither
-            // `Want` nor `Bitfield`, and `Range` is understood by both.)
-            for (start, length) in inner.local_block_runs() {
-                msgs.push(Message::Range(Range {
-                    drop: false,
-                    start,
-                    length,
-                }));
-            }
-            trace!(
-                length = info.length,
-                contiguous_length = info.contiguous_length,
-                remote_length,
-                "send Synchronize (initial sync)"
-            );
-            self.outgoing.push_back(msgs);
+            self.announce_everything(inner);
             self.synced = true;
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -413,9 +382,16 @@ impl ChannelState {
         // ── Poll core events ───────────────────────────────────────────────────
         let mut handled_core_event = false;
         loop {
-            match Pin::new(&mut self.core_events).poll_next(cx) {
-                Poll::Ready(Some(event)) => {
+            match Pin::new(&mut self.core_events).poll_recv(cx) {
+                Poll::Ready(Some(Ok(event))) => {
                     self.on_core_event(event, inner);
+                    handled_core_event = true;
+                }
+                // Some of the missed events may have been of new blocks, which the peer would never
+                // learn we have.
+                Poll::Ready(Some(Err(error))) => {
+                    debug!(%error, "missed core events; announcing everything again");
+                    self.announce_everything(inner);
                     handled_core_event = true;
                 }
                 Poll::Ready(None) => break,
@@ -868,6 +844,42 @@ impl ChannelState {
             priority: 42, // TODO
         })]);
         true
+    }
+
+    /// Tell the peer our length and every block we have.
+    fn announce_everything(&mut self, inner: &HypercoreInner) {
+        let info = inner.info();
+        let remote_length = if info.fork == self.state.shared.remote_fork() {
+            self.state.shared.remote_length()
+        } else {
+            0
+        };
+        let mut messages = vec![Message::Synchronize(Synchronize {
+            fork: info.fork,
+            length: info.length,
+            remote_length,
+            can_upgrade: self.state.can_upgrade,
+            uploading: true,
+            downloading: true,
+        })];
+        // Every run of blocks we hold, not just the contiguous prefix: a reader that has
+        // streamed part of a feed can serve those blocks to peers that connect later. (JS
+        // sends the prefix and answers `Want` with bitfield pages; Rust handles neither
+        // `Want` nor `Bitfield`, and `Range` is understood by both.)
+        for (start, length) in inner.local_block_runs() {
+            messages.push(Message::Range(Range {
+                drop: false,
+                start,
+                length,
+            }));
+        }
+        trace!(
+            length = info.length,
+            contiguous_length = info.contiguous_length,
+            remote_length,
+            "send Synchronize (everything)"
+        );
+        self.outgoing.push_back(messages);
     }
 
     fn on_core_event(&mut self, event: events::Event, inner: &HypercoreInner) {

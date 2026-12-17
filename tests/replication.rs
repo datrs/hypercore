@@ -1114,3 +1114,30 @@ async fn a_replicator_ends_when_its_peer_goes_away() {
         .expect("a peer going away is not an error");
     assert_eq!(reader.peer_count(), 0);
 }
+
+/// The event channel holds 32 events, so a replicator not polled during more appends than that
+/// misses some. Its peer must still learn of every block, or it never asks for them.
+#[tokio::test]
+async fn blocks_appended_while_a_replicator_is_not_polled_are_all_announced() {
+    const APPENDS: u64 = 100;
+    let (writer, reader) = make_writer_reader(&[b"first"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let mut writer_replication = writer.replicate(writer_stream);
+    let reader_replication = tokio::spawn(reader.replicate(reader_stream));
+    let first_block = reader.download(0..1);
+    tokio::select! {
+        _ = download_done_within_5s(&first_block) => {}
+        _ = &mut writer_replication => panic!("the writer's replication ended"),
+    }
+
+    for index in 0..APPENDS {
+        writer.append(&index.to_le_bytes()).await.unwrap();
+    }
+
+    let everything = reader.download(0..APPENDS + 1);
+    tokio::select! {
+        _ = download_done_within_5s(&everything) => {}
+        _ = &mut writer_replication => panic!("the writer's replication ended"),
+    }
+    reader_replication.abort();
+}
