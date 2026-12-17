@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * A replicator that fell more than 32 core events behind, as when not polled during that many
   appends, never told its peer about some of the blocks, so the peer never asked for them and its
   downloads could wait forever. It now announces everything it has again.
+* Blocks are no longer requested, and sent, twice. One that had arrived but was still being written to
+  disk counted as missing, so it was asked for again.
 
 ## [0.17.0] - 2026-12-17
 
