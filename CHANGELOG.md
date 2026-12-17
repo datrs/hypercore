@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * An oplog header too large for its 4096 byte slot, which takes a very large manifest, is an error
   instead of overwriting what follows it.
 * `Manifest` and its parts are now defined in `hypercore_schema` and re-exported here.
+* **Breaking:** `hypercore_schema` bumped to 0.4 and `hypercore-protocol` to 0.10.
 
 ### Removed
 
