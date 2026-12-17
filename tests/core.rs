@@ -2,8 +2,17 @@ pub mod common;
 
 use anyhow::Result;
 use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
-use hypercore::{GetOptions, HypercoreBuilder, Storage};
+use hypercore::{GetOptions, Hypercore, HypercoreBuilder, PartialKeypair, Storage};
+use hypercore_schema::{RequestBlock, RequestUpgrade};
 use tempfile::Builder;
+
+/// What a reader of `writer` is made with.
+fn public_key_only(writer: &Hypercore) -> PartialKeypair {
+    PartialKeypair {
+        public: writer.key_pair().public,
+        secret: None,
+    }
+}
 
 #[tokio::test]
 async fn hypercore_new() -> Result<()> {
@@ -202,5 +211,198 @@ async fn appends_at_the_same_time_queue() -> Result<()> {
     }
     stored.sort();
     assert_eq!(stored, blocks);
+    Ok(())
+}
+
+/// On disk, where each pauses part way for the other to run. Which step of one meets which step of
+/// the other depends on timing and on how many changes came before, so this goes round many times.
+#[tokio::test]
+async fn a_clear_and_an_append_at_the_same_time_queue() -> Result<()> {
+    for changes_before in 0..40u64 {
+        let dir = Builder::new().prefix("clear_and_append").tempdir()?;
+        let path = dir.path().to_string_lossy().to_string();
+        let core = create_hypercore(&path).await?;
+        let length_before = 3 + changes_before % 4;
+        for index in 0..length_before {
+            core.append(&[index as u8; 10]).await?;
+        }
+
+        let mut clearing_core = core.clone();
+        let (cleared, appended) = tokio::join!(clearing_core.clear(1, 2), core.append(b"appended"));
+        cleared?;
+        appended?;
+        let info = core.info();
+        assert_eq!(info.contiguous_length, 1, "round {changes_before}");
+        drop((core, clearing_core));
+
+        let reopened = open_hypercore(&path).await?;
+        assert_eq!(reopened.info(), info, "round {changes_before}");
+        assert!(!reopened.has(1), "round {changes_before}");
+        assert_eq!(
+            reopened
+                .get_with_options(length_before, GetOptions::without_waiting())
+                .await?,
+            Some(b"appended".to_vec()),
+            "round {changes_before}"
+        );
+    }
+    Ok(())
+}
+
+/// Clearing deletes everything between the stored blocks around the range, so it must know of a
+/// block that is being stored there.
+#[tokio::test]
+async fn a_clear_keeps_a_neighbouring_block_arriving_at_the_same_time() -> Result<()> {
+    const LENGTH: u64 = 4;
+    let writer = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    for index in 0..LENGTH {
+        writer.append(&[index as u8 + 1; 10]).await?;
+    }
+    for round in 0..40 {
+        let dir = Builder::new().prefix("clear_and_receive").tempdir()?;
+        let reader =
+            HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
+                .key_pair(public_key_only(&writer))
+                .build()
+                .await?;
+        let block_proof = async |index: u64, upgrade: Option<RequestUpgrade>| -> Result<_> {
+            let nodes = reader.missing_nodes(index).await?;
+            let block = Some(RequestBlock { index, nodes });
+            Ok(writer
+                .create_proof(block, None, None, upgrade)
+                .await?
+                .expect("the writer has the block"))
+        };
+        let upgrade = RequestUpgrade {
+            start: 0,
+            length: LENGTH,
+        };
+        reader
+            .verify_and_apply_proof(block_proof(1, Some(upgrade)).await?)
+            .await?;
+        reader
+            .verify_and_apply_proof(block_proof(3, None).await?)
+            .await?;
+        let arriving = block_proof(2, None).await?;
+
+        let mut clearing_reader = reader.clone();
+        let (cleared, applied) = tokio::join!(
+            clearing_reader.clear(1, 2),
+            reader.verify_and_apply_proof(arriving)
+        );
+        cleared?;
+        assert!(applied?);
+        assert_eq!(reader.get(2).await?, Some(vec![3; 10]), "round {round}");
+        assert!(!reader.has(1));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn making_a_core_read_only_during_an_append_removes_the_secret_key() -> Result<()> {
+    for round in 0..20 {
+        let dir = Builder::new().prefix("read_only_and_append").tempdir()?;
+        let path = dir.path().to_string_lossy().to_string();
+        let core = create_hypercore(&path).await?;
+        core.append(b"first").await?;
+
+        let mut core_made_read_only = core.clone();
+        let (appended, made_read_only) =
+            tokio::join!(core.append(b"second"), core_made_read_only.make_read_only());
+        appended?;
+        assert!(made_read_only?);
+        assert!(!core.info().writeable, "round {round}");
+        drop((core, core_made_read_only));
+
+        let reopened = open_hypercore(&path).await?;
+        assert!(!reopened.info().writeable, "round {round}");
+        assert_eq!(reopened.info().length, 2, "round {round}");
+    }
+    Ok(())
+}
+
+/// A reader that holds only some blocks does not have the tree nodes of the rest.
+#[tokio::test]
+async fn clear_the_only_block_a_reader_holds() -> Result<()> {
+    const LENGTH: u64 = 8;
+    let writer = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    for index in 0..LENGTH {
+        writer.append(&[index as u8; 10]).await?;
+    }
+    for held in 0..LENGTH {
+        let mut reader = HypercoreBuilder::new(Storage::new_memory().await?)
+            .key_pair(public_key_only(&writer))
+            .build()
+            .await?;
+        let block = RequestBlock {
+            index: held,
+            nodes: reader.missing_nodes(held).await?,
+        };
+        let upgrade = RequestUpgrade {
+            start: 0,
+            length: LENGTH,
+        };
+        let proof = writer
+            .create_proof(Some(block), None, None, Some(upgrade))
+            .await?
+            .expect("the writer has the block");
+        assert!(reader.verify_and_apply_proof(proof).await?);
+        assert!(reader.has(held));
+
+        reader.clear(held, held + 1).await?;
+        assert!(!reader.has(held));
+    }
+    Ok(())
+}
+
+/// A `get` that has yet to read the block when it is cleared used to return the zeros left behind.
+#[tokio::test]
+async fn a_get_of_a_block_cleared_part_way_does_not_return_zeros() -> Result<()> {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    let dir = Builder::new().prefix("get_and_clear").tempdir()?;
+    let path = dir.path().to_string_lossy().to_string();
+    let core = create_hypercore(&path).await?;
+    for index in 0..8u8 {
+        core.append(&[index + 1; 10]).await?;
+    }
+    drop(core);
+
+    // Opened again, so that the get starts by reading tree nodes from disk.
+    let mut core = open_hypercore(&path).await?;
+    let reader = core.clone();
+    let mut get = std::pin::pin!(reader.get_with_options(2, GetOptions::without_waiting()));
+    let polled = get.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(
+        polled.is_pending(),
+        "precondition: the get is waiting on the disk"
+    );
+    core.clear(2, 3).await?;
+    assert_eq!(get.await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn contiguous_length_after_clearing_a_block_survives_reopening() -> Result<()> {
+    for length in 2..8u64 {
+        let dir = Builder::new().prefix("contiguous_length").tempdir()?;
+        let path = dir.path().to_string_lossy().to_string();
+        let mut core = create_hypercore(&path).await?;
+        for _ in 0..length {
+            core.append(b"block").await?;
+        }
+        core.clear(1, 2).await?;
+        assert_eq!(core.info().contiguous_length, 1);
+        drop(core);
+        let reopened = open_hypercore(&path).await?;
+        assert_eq!(reopened.info().contiguous_length, 1, "length {length}");
+    }
     Ok(())
 }

@@ -76,6 +76,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Appends at the same time, through clones of a core, queue, as in JS. On disk they used to write
   to the same place: one succeeded and the rest failed, but the block stored could be one of the
   failed ones, no longer matching the core's tree.
+* `clear` and `make_read_only` queue with appends and with blocks arriving from peers, as in JS. A
+  `clear` could zero a neighbouring block that was arriving, which was then returned as stored, or
+  leave `contiguous_length` wrong after an append. An append under way during `make_read_only` could
+  be missing after reopening.
+* `get`, and proofs made for peers, could return zeros for a block that was cleared part way
+  through the read. The block is now treated as missing.
+* `clear` failed (`Could not read from store tree ... out of bounds`) on a reader that did not hold
+  the blocks after the cleared range, leaving the data on disk.
+* `contiguous_length` could be too high after reopening a core with a block cleared from the middle.
 * A core that had received blocks by replication could not be reopened from disk
   (`Compact encoding failed, out of bounds`). Oplog entries decoded their tree upgrade and
   bitfield update from the tree-nodes flag bit instead of their own, so entries with tree nodes

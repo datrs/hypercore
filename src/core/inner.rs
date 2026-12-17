@@ -38,8 +38,8 @@ pub(crate) struct HypercoreInnerInner {
     /// Held by a [`VerifyAndApplyProofFuture`] from checking that its verified changeset still
     /// applies until it is committed, so two proofs (say, the same upgrade from two peers)
     /// can't both pass the check and then collide at commit after writing the oplog. JS's
-    /// `_verifyExclusive` holds `core._mutex` the same way. Held by each append throughout, as JS's
-    /// `append` does, so appends at the same time queue.
+    /// `_verifyExclusive` holds `core._mutex` the same way. Held throughout by everything else that
+    /// writes to the core (append, clear, make read-only), so changes at the same time queue.
     pub(crate) apply_lock: Arc<futures::lock::Mutex<()>>,
 }
 
@@ -601,12 +601,33 @@ impl HypercoreInner {
         }
     }
 
-    pub(crate) fn byte_range(&self, index: u64, initial_infos: Vec<StoreInfo>) -> ByteRangeFuture {
-        ByteRangeFuture {
-            inner: self.inner.clone(),
-            index,
-            infos: initial_infos,
-            pending_read: None,
+    /// Where the block at `index` starts in the data store. For the core's length, where the next
+    /// block will start.
+    pub(crate) async fn byte_offset(&self, index: u64) -> Result<u64, HypercoreError> {
+        let read_nodes = {
+            let inner = self.inner.lock().unwrap();
+            if index == inner.tree.length {
+                return Ok(inner.tree.byte_length);
+            }
+            match inner.tree.byte_offset(index, None)? {
+                Either::Right(byte_offset) => return Ok(byte_offset),
+                Either::Left(instructions) => {
+                    inner.storage.read_infos_to_vec(Vec::from(instructions))
+                }
+            }
+        };
+        let nodes = read_nodes.await?;
+        match self
+            .inner
+            .lock()
+            .unwrap()
+            .tree
+            .byte_offset(index, Some(&nodes))?
+        {
+            Either::Right(byte_offset) => Ok(byte_offset),
+            Either::Left(_) => Err(HypercoreError::InvalidOperation {
+                context: format!("Could not read offset for index {index} from tree"),
+            }),
         }
     }
 
@@ -873,12 +894,19 @@ impl Future for GetFuture {
         loop {
             // Phase 2: storage read for block data (highest priority when active).
             if let Some(fut) = this.block_read_fut.as_mut() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(info)) => {
-                        this.block_read_fut = None;
-                        let inner = this.inner.lock().unwrap();
+                let Poll::Ready(read) = fut.as_mut().poll(cx) else {
+                    return Poll::Pending;
+                };
+                this.block_read_fut = None;
+                let inner_arc = this.inner.clone();
+                let inner = inner_arc.lock().unwrap();
+                if !inner.bitfield.get(this.index) {
+                    // Cleared since the read began, so it may have read what `clear` left behind.
+                    return this.poll_missing_block(cx, inner);
+                }
+                match read {
+                    Err(e) => return Poll::Ready(Err(e)),
+                    Ok(info) => {
                         let byte_range = this.byte_range.as_ref().unwrap();
                         return match inner.block_store.read(byte_range, Some(info)) {
                             Either::Right(data) => Poll::Ready(Ok(Some(data))),
@@ -1473,9 +1501,7 @@ pub(crate) fn update_contiguous_length(
     let end = bitfield_update.start + bitfield_update.length;
     let mut c = header.hints.contiguous_length;
     if bitfield_update.drop {
-        if c <= end && c > bitfield_update.start {
-            c = bitfield_update.start;
-        }
+        c = c.min(bitfield_update.start);
     } else if c <= end && c >= bitfield_update.start {
         c = end;
         while bitfield.get(c) {
