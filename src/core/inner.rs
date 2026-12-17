@@ -524,8 +524,8 @@ impl HypercoreInner {
         true
     }
 
-    /// Release `peer`'s claim on `index`, once it answered or the request was not sent. A
-    /// claim held by another peer is left alone.
+    /// Release `peer`'s claim on `index`, once the block is stored, the peer cannot serve it, or the
+    /// request was not sent. A claim held by another peer is left alone.
     pub(crate) fn release_block_request(
         &self,
         index: u64,

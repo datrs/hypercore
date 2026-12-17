@@ -290,6 +290,8 @@ struct ChannelState {
 
     // Incoming Data → verify_and_apply_proof
     pending_verify_apply: Option<VerifyAndApplyProofFuture>,
+    /// The block `pending_verify_apply` is storing, if its `Data` had one.
+    block_being_applied: Option<u64>,
     /// The Data being applied carries an upgrade, so `upgrade_inflight` clears once it is.
     pending_data_has_upgrade: bool,
 
@@ -339,6 +341,7 @@ impl ChannelState {
             pending_create_proof_id: 0,
             pending_create_proof_fork: 0,
             pending_verify_apply: None,
+            block_being_applied: None,
             pending_data_has_upgrade: false,
             pending_request_indices: VecDeque::new(),
             pending_missing_nodes: None,
@@ -373,38 +376,7 @@ impl ChannelState {
 
         // ── Initial sync ───────────────────────────────────────────────────────
         if !self.synced {
-            let info = inner.info();
-            let remote_length = if info.fork == self.state.shared.remote_fork() {
-                self.state.shared.remote_length()
-            } else {
-                0
-            };
-            let mut msgs = vec![Message::Synchronize(Synchronize {
-                fork: info.fork,
-                length: info.length,
-                remote_length,
-                can_upgrade: self.state.can_upgrade,
-                uploading: true,
-                downloading: true,
-            })];
-            // Every run of blocks we hold, not just the contiguous prefix: a reader that has
-            // streamed part of a feed can serve those blocks to peers that connect later. (JS
-            // sends the prefix and answers `Want` with bitfield pages; Rust handles neither
-            // `Want` nor `Bitfield`, and `Range` is understood by both.)
-            for (start, length) in inner.local_block_runs() {
-                msgs.push(Message::Range(Range {
-                    drop: false,
-                    start,
-                    length,
-                }));
-            }
-            trace!(
-                length = info.length,
-                contiguous_length = info.contiguous_length,
-                remote_length,
-                "send Synchronize (initial sync)"
-            );
-            self.outgoing.push_back(msgs);
+            self.announce_everything(inner);
             self.synced = true;
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -413,9 +385,16 @@ impl ChannelState {
         // ── Poll core events ───────────────────────────────────────────────────
         let mut handled_core_event = false;
         loop {
-            match Pin::new(&mut self.core_events).poll_next(cx) {
-                Poll::Ready(Some(event)) => {
+            match Pin::new(&mut self.core_events).poll_recv(cx) {
+                Poll::Ready(Some(Ok(event))) => {
                     self.on_core_event(event, inner);
+                    handled_core_event = true;
+                }
+                // Some of the missed events may have been of new blocks, which the peer would never
+                // learn we have.
+                Poll::Ready(Some(Err(error))) => {
+                    debug!(%error, "missed core events; announcing everything again");
+                    self.announce_everything(inner);
                     handled_core_event = true;
                 }
                 Poll::Ready(None) => break,
@@ -525,9 +504,11 @@ impl ChannelState {
         if self.pending_verify_apply.is_none()
             && let Some(data) = self.incoming_data.pop_front()
         {
-            // Answered, whether or not it verifies: one that fails can be requested again.
-            if let Some(block) = &data.block {
-                self.release_block_request(block.index, inner);
+            // Answered, so another block can be requested, but this one stays claimed until it is
+            // stored. Until then it counts as missing, and would be requested again.
+            self.block_being_applied = data.block.as_ref().map(|block| block.index);
+            if let Some(index) = self.block_being_applied {
+                self.blocks_requested_in_flight.remove(&index);
             }
             self.pending_data_has_upgrade = data.upgrade.is_some();
             self.pending_verify_apply = Some(inner.verify_and_apply_proof(data.into_proof()));
@@ -538,6 +519,10 @@ impl ChannelState {
                 // waiting `get` or a download range (`next_block_to_request`), as in JS.
                 Poll::Ready(result) => {
                     self.pending_verify_apply = None;
+                    // Whether or not it verified: one that failed can be requested again.
+                    if let Some(index) = self.block_being_applied.take() {
+                        inner.release_block_request(index, &self.state.shared);
+                    }
                     if std::mem::take(&mut self.pending_data_has_upgrade) {
                         self.state.shared.set_upgrade_inflight(false);
                     }
@@ -732,7 +717,7 @@ impl ChannelState {
         }
     }
 
-    /// Undo [`Self::next_block_to_request`]'s claim, once the block's `Data` arrived or its
+    /// Undo [`Self::next_block_to_request`]'s claim on a block this peer will not send, or whose
     /// request was not sent.
     fn release_block_request(&mut self, index: u64, inner: &HypercoreInner) {
         self.blocks_requested_in_flight.remove(&index);
@@ -868,6 +853,42 @@ impl ChannelState {
             priority: 42, // TODO
         })]);
         true
+    }
+
+    /// Tell the peer our length and every block we have.
+    fn announce_everything(&mut self, inner: &HypercoreInner) {
+        let info = inner.info();
+        let remote_length = if info.fork == self.state.shared.remote_fork() {
+            self.state.shared.remote_length()
+        } else {
+            0
+        };
+        let mut messages = vec![Message::Synchronize(Synchronize {
+            fork: info.fork,
+            length: info.length,
+            remote_length,
+            can_upgrade: self.state.can_upgrade,
+            uploading: true,
+            downloading: true,
+        })];
+        // Every run of blocks we hold, not just the contiguous prefix: a reader that has
+        // streamed part of a feed can serve those blocks to peers that connect later. (JS
+        // sends the prefix and answers `Want` with bitfield pages; Rust handles neither
+        // `Want` nor `Bitfield`, and `Range` is understood by both.)
+        for (start, length) in inner.local_block_runs() {
+            messages.push(Message::Range(Range {
+                drop: false,
+                start,
+                length,
+            }));
+        }
+        trace!(
+            length = info.length,
+            contiguous_length = info.contiguous_length,
+            remote_length,
+            "send Synchronize (everything)"
+        );
+        self.outgoing.push_back(messages);
     }
 
     fn on_core_event(&mut self, event: events::Event, inner: &HypercoreInner) {

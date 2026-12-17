@@ -13,6 +13,14 @@ use uint24le_framing::Uint24LELengthPrefixedFraming;
 /// Create a pair of connected in-memory encrypted streams.
 fn connected_pair() -> (impl CipherTrait + 'static, impl CipherTrait + 'static) {
     let (a_b, b_a) = tokio::io::duplex(64 * 1024);
+    encrypted_pair(a_b, b_a)
+}
+
+/// Encrypted streams over the two ends of a connection.
+fn encrypted_pair(
+    a_b: tokio::io::DuplexStream,
+    b_a: tokio::io::DuplexStream,
+) -> (impl CipherTrait + 'static, impl CipherTrait + 'static) {
     let a_b = Uint24LELengthPrefixedFraming::new(a_b.compat());
     let b_a = Uint24LELengthPrefixedFraming::new(b_a.compat());
     let keypair = generate_keypair().unwrap();
@@ -1113,4 +1121,72 @@ async fn a_replicator_ends_when_its_peer_goes_away() {
         .expect("the replicator task should not panic")
         .expect("a peer going away is not an error");
     assert_eq!(reader.peer_count(), 0);
+}
+
+/// The event channel holds 32 events, so a replicator not polled during more appends than that
+/// misses some. Its peer must still learn of every block, or it never asks for them.
+#[tokio::test]
+async fn blocks_appended_while_a_replicator_is_not_polled_are_all_announced() {
+    const APPENDS: u64 = 100;
+    let (writer, reader) = make_writer_reader(&[b"first"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let mut writer_replication = writer.replicate(writer_stream);
+    let reader_replication = tokio::spawn(reader.replicate(reader_stream));
+    let first_block = reader.download(0..1);
+    tokio::select! {
+        _ = download_done_within_5s(&first_block) => {}
+        _ = &mut writer_replication => panic!("the writer's replication ended"),
+    }
+
+    for index in 0..APPENDS {
+        writer.append(&index.to_le_bytes()).await.unwrap();
+    }
+
+    let everything = reader.download(0..APPENDS + 1);
+    tokio::select! {
+        _ = download_done_within_5s(&everything) => {}
+        _ = &mut writer_replication => panic!("the writer's replication ended"),
+    }
+    reader_replication.abort();
+}
+
+/// A block that has arrived but is still being written to disk is not asked for again. Each used to
+/// be sent twice.
+#[tokio::test]
+async fn blocks_being_stored_are_not_requested_again() {
+    const BLOCK_COUNT: u64 = 40;
+    const BLOCK_SIZE: u64 = 64 * 1024;
+    let block = vec![7; BLOCK_SIZE as usize];
+    let blocks = vec![block.as_slice(); BLOCK_COUNT as usize];
+    let (writer, _) = make_writer_reader(&blocks).await;
+    // On disk, so that storing a block takes a while.
+    let reader_storage_dir = tempfile::tempdir().unwrap();
+    let reader_storage = Storage::new_disk(&reader_storage_dir.path().to_path_buf(), false)
+        .await
+        .unwrap();
+    let reader = HypercoreBuilder::new(reader_storage)
+        .key_pair(PartialKeypair {
+            public: writer.key_pair().public,
+            secret: None,
+        })
+        .build()
+        .await
+        .unwrap();
+
+    // A connection through a relay, which counts the bytes.
+    let (writer_end, mut relay_writer_end) = tokio::io::duplex(BLOCK_SIZE as usize);
+    let (reader_end, mut relay_reader_end) = tokio::io::duplex(BLOCK_SIZE as usize);
+    let relay = tokio::spawn(async move {
+        tokio::io::copy_bidirectional(&mut relay_writer_end, &mut relay_reader_end).await
+    });
+    let (writer_stream, reader_stream) = encrypted_pair(writer_end, reader_end);
+    let writer_replication = tokio::spawn(writer.replicate(writer_stream));
+    let reader_replication = tokio::spawn(reader.replicate(reader_stream));
+    download_done_within_5s(&reader.download(0..BLOCK_COUNT)).await;
+
+    writer_replication.abort();
+    reader_replication.abort();
+    let (bytes_from_writer, _) = relay.await.unwrap().unwrap();
+    let blocks_sent = bytes_from_writer / BLOCK_SIZE;
+    assert_eq!(blocks_sent, BLOCK_COUNT, "{bytes_from_writer} bytes sent");
 }
