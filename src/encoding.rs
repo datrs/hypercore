@@ -17,7 +17,7 @@ impl CompactEncoding for ManifestSigner {
         } else {
             return Err(EncodingError::new(
                 EncodingErrorKind::InvalidData,
-                &format!("Unknown signature type: {}", &self.signature),
+                &format!("Unknown signature type: {}", self.signature),
             ));
         };
         let rest = encode_bytes_fixed(&self.namespace, rest)?;
@@ -66,7 +66,7 @@ impl CompactEncoding for Manifest {
         } else {
             return Err(EncodingError::new(
                 EncodingErrorKind::InvalidData,
-                &format!("Unknown hash: {}", &self.hash),
+                &format!("Unknown hash: {}", self.hash),
             ));
         };
         let rest = write_slice(&[1], rest)?;

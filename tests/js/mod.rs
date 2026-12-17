@@ -1,6 +1,8 @@
-use std::fs::{create_dir_all, remove_dir_all, remove_file};
-use std::path::Path;
-use std::process::Command;
+use std::{
+    fs::{create_dir_all, remove_dir_all, remove_file},
+    path::Path,
+    process::Command,
+};
 
 pub fn cleanup() {
     if Path::new("tests/js/node_modules").exists() {

@@ -1,13 +1,13 @@
 use compact_encoding::{
-    CompactEncoding, EncodingError, decode_usize, map_decode, take_array, write_array,
+    CompactEncoding, EncodingError, decode_usize, map_decode, map_encode, sum_encoded_size,
+    take_array, write_array,
 };
-use compact_encoding::{map_encode, sum_encoded_size};
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SigningKey};
 
-use crate::PartialKeypair;
-use crate::VerifyingKey;
-use crate::crypto::Manifest;
-use crate::crypto::default_signer_manifest;
+use crate::{
+    PartialKeypair, VerifyingKey,
+    crypto::{Manifest, default_signer_manifest},
+};
 
 /// Oplog header.
 #[derive(Debug, Clone)]

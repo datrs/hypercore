@@ -1,12 +1,8 @@
-#[cfg(feature = "async-std")]
-use async_std::main as async_main;
-use hypercore::{HypercoreBuilder, HypercoreError, Storage};
+use hypercore::{GetOptions, HypercoreBuilder, HypercoreError, Storage};
 use tempfile::Builder;
-#[cfg(feature = "tokio")]
-use tokio::main as async_main;
 
 /// Example about using an in-memory hypercore.
-#[async_main]
+#[tokio::main]
 async fn main() {
     // For the purposes of this example, first create a
     // temporary directory to hold hypercore.
@@ -23,7 +19,7 @@ async fn main() {
         .expect("Could not create disk storage");
 
     // Build a new disk hypercore
-    let mut hypercore = HypercoreBuilder::new(storage)
+    let hypercore = HypercoreBuilder::new(storage)
         .build()
         .await
         .expect("Could not create disk hypercore");
@@ -62,9 +58,23 @@ async fn main() {
         .await
         .unwrap();
 
-    // The two values return None, but the last one returns correctly
-    assert!(hypercore.get(3).await.unwrap().is_none());
-    assert!(hypercore.get(4).await.unwrap().is_none());
+    // The two cleared values return None (a plain `get` would wait for a peer to supply
+    // them), but the last one returns correctly
+    let local_only = GetOptions::without_waiting;
+    assert!(
+        hypercore
+            .get_with_options(3, local_only())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hypercore
+            .get_with_options(4, local_only())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         hypercore.get(5).await.unwrap().unwrap(),
         b"third value to keep"

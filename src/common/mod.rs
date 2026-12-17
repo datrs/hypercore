@@ -5,11 +5,12 @@ mod node;
 mod peer;
 mod store;
 
-pub use self::error::HypercoreError;
-pub(crate) use self::node::NodeByteRange;
-pub(crate) use self::peer::ValuelessProof;
-pub use self::store::Store;
-pub(crate) use self::store::{StoreInfo, StoreInfoInstruction, StoreInfoType};
+pub use self::{error::HypercoreError, store::Store};
+pub(crate) use self::{
+    node::NodeByteRange,
+    peer::ValuelessProof,
+    store::{StoreInfo, StoreInfoInstruction, StoreInfoType},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BitfieldUpdate {

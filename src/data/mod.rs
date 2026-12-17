@@ -1,5 +1,6 @@
 use crate::common::{NodeByteRange, Store, StoreInfo, StoreInfoInstruction};
 use futures::future::Either;
+use random_access_storage::Bytes;
 
 /// Block store
 #[derive(Debug, Default)]
@@ -16,11 +17,11 @@ impl BlockStore {
         for data in batch.as_ref().iter() {
             buffer.extend_from_slice(data.as_ref());
         }
-        StoreInfo::new_content(Store::Data, byte_length, &buffer)
+        StoreInfo::new_content(Store::Data, byte_length, buffer)
     }
 
     pub(crate) fn put(&self, value: &[u8], offset: u64) -> StoreInfo {
-        StoreInfo::new_content(Store::Data, offset, value)
+        StoreInfo::new_content(Store::Data, offset, Bytes::copy_from_slice(value))
     }
 
     pub(crate) fn read(
@@ -29,7 +30,7 @@ impl BlockStore {
         info: Option<StoreInfo>,
     ) -> Either<StoreInfoInstruction, Box<[u8]>> {
         if let Some(info) = info {
-            Either::Right(info.data.unwrap())
+            Either::Right(Vec::from(info.data.unwrap()).into_boxed_slice())
         } else {
             Either::Left(StoreInfoInstruction::new_content(
                 Store::Data,

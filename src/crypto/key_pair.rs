@@ -1,7 +1,7 @@
 //! Generate an `Ed25519` keypair.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
 use crate::HypercoreError;
 
@@ -16,7 +16,7 @@ pub struct PartialKeypair {
 
 /// Generate a new `Ed25519` key pair.
 pub fn generate() -> SigningKey {
-    let mut csprng = OsRng;
+    let mut csprng = UnwrapErr(SysRng);
     SigningKey::generate(&mut csprng)
 }
 

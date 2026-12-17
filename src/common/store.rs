@@ -1,3 +1,5 @@
+use random_access_storage::Bytes;
+
 /// The types of stores that can be created.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Store {
@@ -39,20 +41,23 @@ pub(crate) struct StoreInfo {
     pub(crate) info_type: StoreInfoType,
     pub(crate) index: u64,
     pub(crate) length: Option<u64>,
-    pub(crate) data: Option<Box<[u8]>>,
+    pub(crate) data: Option<Bytes>,
     /// When reading, indicates missing value (can be true only if allow_miss is given as instruction).
     /// When writing indicates that the value should be dropped.
     pub(crate) miss: bool,
 }
 
 impl StoreInfo {
-    pub(crate) fn new_content(store: Store, index: u64, data: &[u8]) -> Self {
+    /// Takes `data` owned so it reaches [random_access_storage::RandomAccess::write] without a
+    /// copy: pass a `Vec<u8>` or a `&'static [u8]`, or `Bytes::copy_from_slice` a borrowed slice.
+    pub(crate) fn new_content(store: Store, index: u64, data: impl Into<Bytes>) -> Self {
+        let data = data.into();
         Self {
             store,
             info_type: StoreInfoType::Content,
             index,
             length: Some(data.len() as u64),
-            data: Some(data.into()),
+            data: Some(data),
             miss: false,
         }
     }

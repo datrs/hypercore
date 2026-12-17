@@ -11,9 +11,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+* Replication over the Hypercore wire protocol, always compiled in:
+  * `Hypercore::replicate` builds a `Replicator` driving a Noise-encrypted connection, and
+    `Hypercore::replicator` builds an unconnected one to attach a connection to later.
+  * `Replicator::with_connection` and `Replicator::with_connection_stream` attach a transport.
+  * `Hypercore::attach_replicator` attaches a `Replicator` to the core.
+  * `Hypercore::attach_channel` joins a channel on an already-multiplexed `hypercore-protocol`
+    connection, for hosting several cores over one stream.
+  * Polling `Hypercore::get` drives replication, so a request for a block the core does not have
+    is served from peers.
+* `HypercoreError::Protocol`, wrapping `hypercore_protocol::Error`.
+* `From<RandomAccessError> for HypercoreError`.
+* `Hypercore::update(UpdateOptions { wait, force, timeout })` fetches the newest state from
+  peers: `Ok(true)` when the verified length grew, `Ok(false)` when peers confirmed there is
+  nothing newer, `HypercoreError::Timeout` when nobody answered in time.
+* `Hypercore::get_with_options(index, GetOptions { wait, timeout })`, like JS
+  `core.get(index, opts)`. `GetOptions::without_waiting()` reads local data only.
+* `Hypercore::download(range)`, like JS `core.download({ start, end })`: replicators fetch the
+  range's blocks while the returned `Download` lives, and dropping it cancels.
+  `Download::done()` resolves once every block of a bounded range is local.
+* `HypercoreError::Timeout`.
+* `hypercore::hypercore_handshake` re-exports the handshake crate whose `CipherTrait` streams
+  `Hypercore::replicate` takes, so dependents name its types at the version hypercore was built
+  against instead of depending on it themselves.
+
 ### Changed
 
+* `Hypercore` is now `Clone`, sharing one underlying core between clones.
+* `Hypercore::get` waits for a missing block, as JS does, until it arrives or its timeout
+  (`HypercoreError::Timeout`); it no longer answers `Ok(None)` for a block it does not have yet.
+* Blocks are fetched only when asked for, by a waiting `get` or a `download` range, as in JS
+  v10.31.10. Reading a block used to quietly download everything after it, one round trip at
+  a time.
+* A peer that can't serve a requested block answers `NoData`, as JS does, and at sync a peer
+  advertises every run of blocks it holds, not only its contiguous prefix, so a reader holding
+  part of a feed can serve it.
+* `append`, `append_batch`, `get`, `create_proof`, `verify_and_apply_proof`, `missing_nodes` and
+  `missing_nodes_from_merkle_tree_index` take `&self` rather than `&mut self`.
+* `key_pair` returns `PartialKeypair` by value instead of `&PartialKeypair`.
+* `verify_and_apply_proof` takes `Proof` by value instead of `&Proof`.
+* `StorageTraits` now requires `Send + Sync`.
+* Internals were reworked to produce owned (`'static`) futures rather than futures borrowing the
+  core, which is what lets replication hold work in flight across calls.
+* `random-access-storage` bumped to `6.0`, `random-access-memory` to `4.0`, and
+  `random-access-disk` to `4.1`.
+* Data written to storage is held as `Bytes`, which random-access-storage 6.0's `write` takes, so
+  it is no longer copied on its way to storage (it was copied twice: into the pending write, then
+  again by the storage).
+* `hypercore_handshake` bumped to `0.7` and `hypercore-protocol` to `0.8`. Streams passed to
+  `Hypercore::replicate` must implement 0.7's `CipherTrait`.
+* The `replication` feature was removed; replication is always included, and `async-broadcast`,
+  `range-set-blaze`, `hypercore-protocol` and `hypercore_handshake` are now required dependencies.
+* `src/core.rs` was split into `src/core/mod.rs` and `src/core/inner.rs`.
+
 ### Removed
+
+* The `tokio` and `async-std` features. `async-std` is no longer supported and tokio is used
+  unconditionally, so there is no longer a runtime to select.
+* The `shared-core` feature and its `SharedCore` type. `Hypercore` is now `Clone` and its methods
+  take `&self`, so wrapping it in an `Arc<Mutex<_>>` is no longer needed.
+
+### Fixed
+
+* A core that had received blocks by replication could not be reopened from disk
+  (`Compact encoding failed, out of bounds`). Oplog entries decoded their tree upgrade and
+  bitfield update from the tree-nodes flag bit instead of their own, so entries with tree nodes
+  but no upgrade ran off the end. Present since v0.15.0. Stores were written correctly and open
+  without migration.
+* A reader requested blocks past its own verified length when a peer advertised more than it
+  had verified yet, and replication failed verifying the reply (`Could not read from store
+  tree ... out of bounds`). Such blocks now wait for the upgrade that verifies them.
+* A reader could stall one upgrade behind a writer that appended before it learned the reader's
+  new length. A peer only answered the first `Synchronize` with its own, so the writer never
+  acknowledged the reader's length, and the reader never requested the upgrade. It now also
+  answers whenever it is ahead of the peer, as JS does.
+* Opening an oplog whose last entry is partial, as left by a crash partway through an atomic
+  batch, hung forever. The unfinished batch is now dropped.
+* A peer dropped an incoming `Request` that arrived while it was still building the proof for
+  the previous one, and an incoming `Data` that arrived while it was still applying the
+  previous one. A dropped upgrade request was never re-sent, so the reader stopped following
+  the writer. Both are now queued and handled in order.
+* On disk storage, tree nodes were unreadable while a flush was writing them: the flush
+  removed them from memory before the write landed, so a `get` or proof running alongside an
+  `append` could fail with `Could not read from store tree ... out of bounds`. They now stay
+  readable from memory until their write completes.
+* A seek proof could point at the wrong block when some of the tree nodes it needed were in
+  memory and others were still to be read from storage.
+* A block request that a peer never answered was never sent to anyone else, so a `get` or
+  download stalled on that block. A request answered with `NoData`, or unanswered after 20 s
+  (then cancelled), is now sent to another peer, and that peer is not asked for the block again.
+* Two peers sending a reader the same upgrade could fail the second at commit ("Tree was
+  modified during changeset") after it had already written to the oplog, header and bitfield,
+  ending that channel and leaving the core inconsistent. Applying a proof is now serialized
+  from the check to the commit, as in JS, and a proof that no longer applies resolves
+  `Ok(false)` before anything is written.
+* Block requests multiplied during sequential reads, roughly doubling from one block to the
+  next until a `get` timed out behind the duplicate replies.
+* A `Replicator` never ended when its peer went away, and the dead peer stayed counted. Fixed
+  together with `hypercore_handshake` 0.7 and `hypercore-protocol` 0.8. A connection framed
+  with `uint24le_framing` needs 0.2.1, whose stream ends at EOF.
+* A replicator paused partway through a disk read blocked every other operation on that file,
+  so an append on the same core waited forever. Fixed by `random-access-disk` 4.1.
 
 
 

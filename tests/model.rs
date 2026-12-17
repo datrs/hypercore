@@ -1,7 +1,6 @@
 pub mod common;
 
-use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
+use proptest::{prelude::*, test_runner::FileFailurePersistence};
 use proptest_derive::Arbitrary;
 
 const MAX_FILE_SIZE: u64 = 50000;
@@ -44,13 +43,6 @@ proptest! {
   })]
 
   #[test]
-  #[cfg(feature = "async-std")]
-  fn implementation_matches_model(ops: Vec<Op>) {
-    assert!(async_std::task::block_on(assert_implementation_matches_model(ops)));
-  }
-
-  #[test]
-  #[cfg(feature = "tokio")]
   fn implementation_matches_model(ops: Vec<Op>) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     assert!(rt.block_on(async {
@@ -60,7 +52,7 @@ proptest! {
 }
 
 async fn assert_implementation_matches_model(ops: Vec<Op>) -> bool {
-    use hypercore::{HypercoreBuilder, Storage};
+    use hypercore::{GetOptions, HypercoreBuilder, Storage};
 
     let storage = Storage::new_memory()
         .await
@@ -82,8 +74,9 @@ async fn assert_implementation_matches_model(ops: Vec<Op>) -> bool {
                 model.push(Some(data));
             }
             Op::Get { index } => {
+                // Cleared or past-the-end blocks would be waited for by a plain `get`.
                 let data = hypercore
-                    .get(index)
+                    .get_with_options(index, GetOptions::without_waiting())
                     .await
                     .expect("Get should be successful");
                 if index >= hypercore.info().length {

@@ -1,16 +1,12 @@
-#![forbid(
-    unsafe_code,
-    future_incompatible,
-    rust_2018_idioms,
-    rust_2018_compatibility,
-    missing_debug_implementations,
-    missing_docs
-)]
+#![forbid(unsafe_code, future_incompatible)]
 #![doc(test(attr(deny(warnings))))]
 #![warn(
     unreachable_pub,
     redundant_lifetimes,
     non_local_definitions,
+    missing_debug_implementations,
+    //missing_docs,
+    clippy::unused_async,
     clippy::needless_pass_by_value,
     clippy::needless_pass_by_ref_mut,
     clippy::enum_glob_use
@@ -33,33 +29,20 @@
 //!
 //! When using disk storage, clearing values may create sparse files. On by default.
 //!
-//! ### `async-std` (default)
-//!
-//! Use the async-std runtime, on by default. Either this or `tokio` is mandatory.
-//!
-//! ### `tokio`
-//!
-//! Use the tokio runtime. Either this or `async_std` is mandatory.
-//!
 //! ### `cache`
 //!
 //! Use a moka cache for merkle tree nodes to speed-up reading.
 //!
 //! ## Example
 //! ```rust
-//! # #[cfg(feature = "tokio")]
 //! # tokio_test::block_on(async {
-//! # example().await;
-//! # });
-//! # #[cfg(feature = "async-std")]
-//! # async_std::task::block_on(async {
 //! # example().await;
 //! # });
 //! # async fn example() {
 //! use hypercore::{HypercoreBuilder, Storage};
 //!
 //! // Create an in-memory hypercore using a builder
-//! let mut hypercore = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+//! let hypercore = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
 //!     .build()
 //!     .await
 //!     .unwrap();
@@ -84,7 +67,6 @@
 
 pub mod encoding;
 pub mod prelude;
-#[cfg(feature = "replication")]
 pub mod replication;
 
 mod bitfield;
@@ -99,12 +81,18 @@ mod tree;
 
 #[cfg(feature = "cache")]
 pub use crate::builder::CacheOptionsBuilder;
-pub use crate::builder::HypercoreBuilder;
-pub use crate::common::{HypercoreError, Store};
-pub use crate::core::{AppendOutcome, Hypercore, Info};
-pub use crate::crypto::{PartialKeypair, generate_signing_key, sign, verify};
-pub use crate::storage::{Storage, StorageTraits};
-pub use ed25519_dalek::{
-    KEYPAIR_LENGTH, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SecretKey, Signature, SigningKey,
-    VerifyingKey,
+pub use crate::{
+    builder::HypercoreBuilder,
+    common::{HypercoreError, Store},
+    core::{AppendOutcome, GetOptions, Hypercore, Info},
+    crypto::{PartialKeypair, generate_signing_key, sign, verify},
+    storage::{Storage, StorageTraits},
 };
+pub use ed25519_dalek::{
+    KEYPAIR_LENGTH, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SecretKey, Signature, SignatureError,
+    SigningKey, VerifyingKey,
+};
+/// The handshake crate whose [`CipherTrait`](hypercore_handshake::CipherTrait) streams
+/// [`Hypercore::replicate`] takes. Name its types through this re-export so they are always the
+/// version this crate was built against.
+pub use hypercore_handshake;

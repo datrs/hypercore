@@ -5,9 +5,11 @@ use compact_encoding::{
 use futures::future::Either;
 use std::convert::{TryFrom, TryInto};
 
-use crate::common::{BitfieldUpdate, Store, StoreInfo, StoreInfoInstruction};
-use crate::tree::MerkleTreeChangeset;
-use crate::{HypercoreError, PartialKeypair};
+use crate::{
+    HypercoreError, PartialKeypair,
+    common::{BitfieldUpdate, Store, StoreInfo, StoreInfoInstruction},
+    tree::MerkleTreeChangeset,
+};
 
 use hypercore_schema::Node;
 
@@ -180,7 +182,8 @@ impl Oplog {
                     }
 
                     // Remove all trailing partial entries
-                    while !partials.is_empty() && partials[partials.len() - 1] {
+                    while partials.last() == Some(&true) {
+                        partials.pop();
                         entries.pop();
                     }
                     outcome.entries = Some(entries.into_boxed_slice());
@@ -320,7 +323,7 @@ impl Oplog {
         self.entries_length += len as u64;
         self.entries_byte_length += size as u64;
 
-        Ok(vec![StoreInfo::new_content(Store::Oplog, index, &buffer)].into_boxed_slice())
+        Ok(vec![StoreInfo::new_content(Store::Oplog, index, buffer)].into_boxed_slice())
     }
 
     fn fresh(key_pair: PartialKeypair) -> Result<OplogOpenOutcome, HypercoreError> {
@@ -381,7 +384,7 @@ impl Oplog {
         Ok((
             new_header_bits,
             vec![
-                StoreInfo::new_content(Store::Oplog, oplog_slot as u64, &buffer),
+                StoreInfo::new_content(Store::Oplog, oplog_slot as u64, buffer),
                 StoreInfo::new_truncate(Store::Oplog, truncate_index),
             ]
             .into_boxed_slice(),
@@ -502,4 +505,81 @@ fn encode_with_leader<'a>(
         data_buff,
     )?;
     Ok(rest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{common::StoreInfoType, crypto::generate_signing_key};
+    use random_access_storage::Bytes;
+
+    fn entry_with_user_data(value: &str) -> Entry {
+        Entry {
+            user_data: vec![value.to_string()],
+            tree_nodes: vec![],
+            tree_upgrade: None,
+            bitfield: None,
+        }
+    }
+
+    /// Applies `infos` the way storage flushes them, to an in-memory oplog file.
+    fn flush_to_bytes(oplog_bytes: &mut Vec<u8>, infos: &[StoreInfo]) {
+        for info in infos {
+            match info.info_type {
+                StoreInfoType::Content => {
+                    let data = info.data.as_ref().expect("content info carries data");
+                    let start = info.index as usize;
+                    if oplog_bytes.len() < start + data.len() {
+                        oplog_bytes.resize(start + data.len(), 0);
+                    }
+                    oplog_bytes[start..start + data.len()].copy_from_slice(data);
+                }
+                StoreInfoType::Size => oplog_bytes.resize(info.index as usize, 0),
+            }
+        }
+    }
+
+    fn open_entries(oplog_bytes: &[u8]) -> Result<Box<[Entry]>, HypercoreError> {
+        let info = StoreInfo::new_content(Store::Oplog, 0, Bytes::copy_from_slice(oplog_bytes));
+        match Oplog::open(&None, Some(info))? {
+            Either::Right(outcome) => Ok(outcome.entries.expect("oplog has an entries section")),
+            Either::Left(_) => panic!("oplog asked for more data after being given all of it"),
+        }
+    }
+
+    /// An atomic batch marks every entry but the last as partial. If the process dies partway
+    /// through writing the batch, the oplog ends in a partial entry, and opening it must drop
+    /// that unfinished batch rather than spin forever.
+    #[test]
+    fn open_drops_an_atomic_batch_that_was_only_partly_written() -> Result<(), HypercoreError> {
+        let signing_key = generate_signing_key();
+        let key_pair = PartialKeypair {
+            public: signing_key.verifying_key(),
+            secret: Some(signing_key),
+        };
+        let mut fresh = Oplog::fresh(key_pair)?;
+        let mut oplog_bytes = Vec::new();
+        flush_to_bytes(&mut oplog_bytes, &fresh.infos_to_flush);
+
+        let committed = entry_with_user_data("committed");
+        let infos = fresh.oplog.append_entries(&[committed], false)?;
+        flush_to_bytes(&mut oplog_bytes, &infos);
+
+        let first_of_batch = entry_with_user_data("first of batch");
+        let second_of_batch = entry_with_user_data("second of batch");
+        let first_of_batch_size = LEADER_SIZE + first_of_batch.encoded_size()?;
+        let infos = fresh
+            .oplog
+            .append_entries(&[first_of_batch, second_of_batch], true)?;
+        let mut whole_batch_bytes = oplog_bytes.clone();
+        flush_to_bytes(&mut whole_batch_bytes, &infos);
+        let torn_batch_bytes = &whole_batch_bytes[..oplog_bytes.len() + first_of_batch_size];
+
+        let entries = open_entries(torn_batch_bytes)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].user_data, vec!["committed".to_string()]);
+
+        assert_eq!(open_entries(&whole_batch_bytes)?.len(), 3);
+        Ok(())
+    }
 }

@@ -1,0 +1,545 @@
+//! Live replication between this crate and JS hypercore (the version in `tests/js`), over TCP.
+//!
+//! `js_interop.rs` checks that the two agree on the bytes on disk; this checks that they
+//! agree on the wire: the Noise handshake, the protomux channel, and hypercore's replication
+//! messages (`Synchronize`, `Request`, `Data`, `Want`, `Bitfield`, `Range`), in each direction
+//! and with each side as the Noise initiator.
+//!
+//! Each test runs a JS hypercore in a Node.js REPL (`rusty_nodejs_repl`), on storage in a temp
+//! dir, and connects it to a Rust `Hypercore` the way JS peers connect to each other:
+//! `socket.pipe(core.replicate(isInitiator)).pipe(socket)` on the JS side, and on the Rust side
+//! a `Cipher` over the same TCP socket with hypercore's 24-bit length framing.
+//!
+//! Part of the plain `cargo test`, like hyperswarm's JS tests. Needs Node.js and npm; the first
+//! run installs `tests/js`'s packages if they are missing.
+//!
+//! Unix only: `rusty_nodejs_repl` starts Node.js through `sh` and stops it with `kill`.
+#![cfg(unix)]
+pub mod js;
+
+use std::{path::Path, sync::Once, time::Duration};
+
+use anyhow::{Context, Result};
+use hypercore::{Hypercore, HypercoreBuilder, PartialKeypair, Storage, VerifyingKey};
+use hypercore_handshake::{
+    Cipher, CipherTrait,
+    state_machine::{SecStream, hc_specific::generate_keypair},
+};
+use rusty_nodejs_repl::{Config, Repl};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_util::compat::TokioAsyncReadCompatExt;
+use uint24le_framing::Uint24LELengthPrefixedFraming;
+
+/// How long any one wait for the other side may take before the test fails instead of hanging.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+static INSTALL: Once = Once::new();
+
+/// `tests/js/node_modules`, installing it first if it is missing.
+fn node_modules() -> String {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let node_modules = format!("{manifest_dir}/tests/js/node_modules");
+    INSTALL.call_once(|| {
+        if !Path::new(&node_modules).join("hypercore").exists() {
+            js::install();
+        }
+    });
+    node_modules
+}
+
+/// Which side starts the Noise handshake. JS's `core.replicate(isInitiator)`.
+#[derive(Clone, Copy, Debug)]
+enum Initiator {
+    Rust,
+    Js,
+}
+
+/// A JS hypercore in a Node.js REPL, on storage that lasts as long as this does.
+struct JsPeer {
+    repl: Repl,
+    _storage: TempDir,
+}
+
+impl JsPeer {
+    /// A JS peer with a writable core of its own.
+    async fn writer() -> Result<Self> {
+        Self::start("core = new Hypercore(storage); await core.ready();").await
+    }
+
+    /// A JS peer with a read-only replica of the core whose public key is `key`.
+    async fn reader(key: &VerifyingKey) -> Result<Self> {
+        let key = data_encoding::HEXLOWER.encode(key.as_bytes());
+        Self::start(&format!(
+            "core = new Hypercore(storage, Buffer.from('{key}', 'hex')); await core.ready();"
+        ))
+        .await
+    }
+
+    async fn start(make_core: &str) -> Result<Self> {
+        let storage = TempDir::new()?;
+        let mut config = Config::build()?;
+        config.imports.push(
+            "Hypercore = require('hypercore');
+net = require('net');"
+                .into(),
+        );
+        config.after.push(
+            "if (globalThis.peerSocket) peerSocket.destroy();
+if (globalThis.core) await core.close();"
+                .into(),
+        );
+        config.path_to_node_modules = Some(node_modules());
+        let mut repl = config.start().await?;
+        let storage_path = storage.path().display().to_string();
+        repl.run(format!("storage = {storage_path:?}; {make_core}"))
+            .await?;
+        Ok(Self {
+            repl,
+            _storage: storage,
+        })
+    }
+
+    async fn key(&mut self) -> Result<VerifyingKey> {
+        let key = self.text("output(core.key.toString('hex'))").await?;
+        let key: [u8; 32] = data_encoding::HEXLOWER
+            .decode(key.as_bytes())?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("a public key is 32 bytes"))?;
+        Ok(VerifyingKey::from_bytes(&key)?)
+    }
+
+    async fn append(&mut self, blocks: &[Vec<u8>]) -> Result<()> {
+        for block in blocks {
+            let hex = data_encoding::HEXLOWER.encode(block);
+            self.repl
+                .run(format!("await core.append(Buffer.from('{hex}', 'hex'));"))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Run `code` and return what it passes to the REPL's `output`, failing after [`PATIENCE`].
+    async fn text(&mut self, code: &str) -> Result<String> {
+        tokio::time::timeout(PATIENCE, self.repl.str_run(code))
+            .await
+            .with_context(|| format!("JS did not finish in time: {code}"))?
+            .map_err(Into::into)
+    }
+
+    /// Wait for the JS core to learn of a longer core from its peers, then its length.
+    async fn update_and_length(&mut self) -> Result<u64> {
+        let length = self
+            .text("await core.update({ wait: true }); output(String(core.length))")
+            .await?;
+        Ok(length.parse()?)
+    }
+
+    /// The JS core's length as it stands, without waiting for news.
+    async fn length(&mut self) -> Result<u64> {
+        Ok(self.text("output(String(core.length))").await?.parse()?)
+    }
+
+    /// Every block from `start` to `end_exclusive`, as JS reads them (waiting for any it lacks).
+    async fn blocks(&mut self, start: u64, end_exclusive: u64) -> Result<Vec<Vec<u8>>> {
+        let hex = self
+            .text(&format!(
+                "const blocks = [];
+for (let i = {start}; i < {end_exclusive}; i++) blocks.push((await core.get(i)).toString('hex'));
+output(blocks.join('\\n'))"
+            ))
+            .await?;
+        hex.lines()
+            .map(|block| Ok(data_encoding::HEXLOWER.decode(block.as_bytes())?))
+            .collect()
+    }
+
+    /// Whether JS has block `index` locally, and its contiguous length.
+    async fn has_and_contiguous_length(&mut self, index: u64) -> Result<(bool, u64)> {
+        let answer = self
+            .text(&format!(
+                "output(`${{await core.has({index})}} ${{core.contiguousLength}}`)"
+            ))
+            .await?;
+        let (has, contiguous) = answer
+            .split_once(' ')
+            .with_context(|| format!("unexpected answer {answer:?}"))?;
+        Ok((has.parse()?, contiguous.parse()?))
+    }
+
+    /// Download `start..end_exclusive` without reading it. JS's `core.download(range).done()`.
+    async fn download(&mut self, start: u64, end_exclusive: u64) -> Result<()> {
+        self.text(&format!(
+            "await core.download({{ start: {start}, end: {end_exclusive} }}).done(); output('')"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    /// Stop replicating: close the connection to the other side.
+    async fn disconnect(&mut self) -> Result<()> {
+        self.text("peerSocket.destroy(); peerSocket = null; output('')")
+            .await?;
+        Ok(())
+    }
+
+    /// Start replicating with whoever accepts on `listener`'s port, as JS peers connect to
+    /// each other.
+    async fn connect(&mut self, listener: &TcpListener, initiator: Initiator) -> Result<()> {
+        let port = listener.local_addr()?.port();
+        let js_is_initiator = matches!(initiator, Initiator::Js);
+        self.repl
+            .run(format!(
+                // Not `socket`: the REPL's own connection to us goes by that name.
+                "peerSocket = net.connect({port}, '127.0.0.1');
+peerSocket.pipe(core.replicate({js_is_initiator})).pipe(peerSocket);"
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn stop(mut self) -> Result<()> {
+        self.repl.stop().await?;
+        Ok(())
+    }
+}
+
+/// Accept the JS peer's connection on `listener` and wrap it the way JS's `replicate` does:
+/// hypercore's 24-bit length framing, then a Noise XX handshake.
+async fn accept(
+    listener: &TcpListener,
+    initiator: Initiator,
+) -> Result<impl CipherTrait + 'static> {
+    let (socket, _) = tokio::time::timeout(PATIENCE, listener.accept())
+        .await
+        .context("the JS peer never connected")??;
+    let framed = Box::new(Uint24LELengthPrefixedFraming::new(socket.compat()));
+    Ok(match initiator {
+        Initiator::Rust => Cipher::new(Some(framed), SecStream::new_initiator_xx(&[])?.into()),
+        Initiator::Js => Cipher::new(
+            Some(framed),
+            SecStream::new_responder_xx(&generate_keypair()?, &[])?.into(),
+        ),
+    })
+}
+
+/// A Rust peer connected to `js` over TCP, replicating `core`.
+async fn connect_rust(
+    js: &mut JsPeer,
+    core: &Hypercore,
+    initiator: Initiator,
+    how: Driving,
+) -> Result<Option<tokio::task::JoinHandle<()>>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    js.connect(&listener, initiator).await?;
+    let cipher = accept(&listener, initiator).await?;
+    let replicator = core.replicate(cipher);
+    Ok(match how {
+        Driving::Spawned => Some(tokio::spawn(async move {
+            let _ = replicator.await;
+        })),
+        Driving::Attached => {
+            core.attach_replicator(replicator);
+            None
+        }
+    })
+}
+
+/// How the Rust side's replicator runs.
+#[derive(Clone, Copy)]
+enum Driving {
+    /// On a task of its own, for a Rust core that only serves: nothing else would poll it.
+    Spawned,
+    /// Attached to the core, so the core's own `get`, `update` and `download` drive it, as hrss
+    /// does.
+    Attached,
+}
+
+async fn rust_writer(blocks: &[Vec<u8>]) -> Result<Hypercore> {
+    let core = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    for block in blocks {
+        core.append(block).await?;
+    }
+    Ok(core)
+}
+
+async fn rust_reader(key: VerifyingKey) -> Result<Hypercore> {
+    Ok(HypercoreBuilder::new(Storage::new_memory().await?)
+        .key_pair(PartialKeypair {
+            public: key,
+            secret: None,
+        })
+        .build()
+        .await?)
+}
+
+/// `count` distinct blocks of `size` bytes each, so a block in the wrong place shows.
+fn blocks(count: usize, size: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            let mut block = format!("block {i}:").into_bytes();
+            block.resize(size.max(block.len()), (i % 251) as u8);
+            block
+        })
+        .collect()
+}
+
+/// Read blocks `start..end_exclusive` from a Rust core, waiting for each, failing after
+/// [`PATIENCE`].
+async fn rust_blocks(core: &Hypercore, start: u64, end_exclusive: u64) -> Result<Vec<Vec<u8>>> {
+    let mut read = Vec::new();
+    for index in start..end_exclusive {
+        let block = tokio::time::timeout(PATIENCE, core.get(index))
+            .await
+            .with_context(|| format!("Rust never got block {index}"))??
+            .with_context(|| format!("block {index} is missing"))?;
+        read.push(block);
+    }
+    Ok(read)
+}
+
+/// A Rust writer's blocks reach a JS reader, whichever side starts the handshake.
+async fn rust_writer_to_js_reader(initiator: Initiator) -> Result<()> {
+    let written = blocks(5, 32);
+    let writer = rust_writer(&written).await?;
+    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let _serving = connect_rust(&mut js, &writer, initiator, Driving::Spawned).await?;
+
+    assert_eq!(js.update_and_length().await?, 5);
+    assert_eq!(js.blocks(0, 5).await?, written);
+    js.stop().await
+}
+
+#[tokio::test]
+async fn a_rust_writer_replicates_to_a_js_reader_js_initiating() -> Result<()> {
+    rust_writer_to_js_reader(Initiator::Js).await
+}
+
+#[tokio::test]
+async fn a_rust_writer_replicates_to_a_js_reader_rust_initiating() -> Result<()> {
+    rust_writer_to_js_reader(Initiator::Rust).await
+}
+
+/// A JS writer's blocks reach a Rust reader, whichever side starts the handshake.
+async fn js_writer_to_rust_reader(initiator: Initiator) -> Result<()> {
+    let written = blocks(5, 32);
+    let mut js = JsPeer::writer().await?;
+    js.append(&written).await?;
+    let reader = rust_reader(js.key().await?).await?;
+    connect_rust(&mut js, &reader, initiator, Driving::Attached).await?;
+
+    assert_eq!(rust_blocks(&reader, 0, 5).await?, written);
+    assert_eq!(reader.info().length, 5);
+    js.stop().await
+}
+
+#[tokio::test]
+async fn a_js_writer_replicates_to_a_rust_reader_js_initiating() -> Result<()> {
+    js_writer_to_rust_reader(Initiator::Js).await
+}
+
+#[tokio::test]
+async fn a_js_writer_replicates_to_a_rust_reader_rust_initiating() -> Result<()> {
+    js_writer_to_rust_reader(Initiator::Rust).await
+}
+
+/// Blocks the Rust writer appends while connected reach the JS reader as they are written.
+#[tokio::test]
+async fn rust_appends_reach_a_connected_js_reader() -> Result<()> {
+    let written = blocks(6, 32);
+    let writer = rust_writer(&written[..2]).await?;
+    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let _serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js.update_and_length().await?, 2);
+
+    for (index, block) in written.iter().enumerate().skip(2) {
+        writer.append(block).await?;
+        // `get` past the length waits for the writer to say it grew; `update` would race the
+        // writer's announcement, in JS as here.
+        assert_eq!(
+            js.blocks(index as u64, index as u64 + 1).await?,
+            std::slice::from_ref(block)
+        );
+        assert_eq!(js.length().await?, index as u64 + 1);
+    }
+    js.stop().await
+}
+
+/// Blocks the JS writer appends while connected reach the Rust reader through `update`.
+#[tokio::test]
+async fn js_appends_reach_a_connected_rust_reader() -> Result<()> {
+    let written = blocks(6, 32);
+    let mut js = JsPeer::writer().await?;
+    js.append(&written[..2]).await?;
+    let reader = rust_reader(js.key().await?).await?;
+    connect_rust(&mut js, &reader, Initiator::Rust, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&reader, 0, 2).await?, written[..2]);
+
+    for (index, block) in written.iter().enumerate().skip(2) {
+        js.append(std::slice::from_ref(block)).await?;
+        // `get` past the length waits for the writer to say it grew; `update` would race the
+        // writer's announcement, in Rust as in JS.
+        assert_eq!(
+            rust_blocks(&reader, index as u64, index as u64 + 1).await?,
+            std::slice::from_ref(block)
+        );
+        assert_eq!(reader.info().length, index as u64 + 1);
+    }
+    js.stop().await
+}
+
+/// A JS reader asking for one block in the middle gets just that block from a Rust writer:
+/// a sparse replica, with the blocks before it still missing.
+#[tokio::test]
+async fn a_js_reader_gets_one_block_from_a_rust_writer_and_nothing_else() -> Result<()> {
+    let written = blocks(20, 32);
+    let writer = rust_writer(&written).await?;
+    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let _serving = connect_rust(&mut js, &writer, Initiator::Rust, Driving::Spawned).await?;
+
+    assert_eq!(js.update_and_length().await?, 20);
+    assert_eq!(js.blocks(13, 14).await?, [written[13].clone()]);
+    assert_eq!(js.has_and_contiguous_length(0).await?, (false, 0));
+    assert_eq!(js.has_and_contiguous_length(13).await?, (true, 0));
+    js.stop().await
+}
+
+/// The same the other way: a Rust reader gets one block from a JS writer and nothing else.
+#[tokio::test]
+async fn a_rust_reader_gets_one_block_from_a_js_writer_and_nothing_else() -> Result<()> {
+    let written = blocks(20, 32);
+    let mut js = JsPeer::writer().await?;
+    js.append(&written).await?;
+    let reader = rust_reader(js.key().await?).await?;
+    connect_rust(&mut js, &reader, Initiator::Js, Driving::Attached).await?;
+
+    assert_eq!(rust_blocks(&reader, 13, 14).await?, [written[13].clone()]);
+    assert!(!reader.has(0), "block 0 was never asked for");
+    assert!(reader.has(13));
+    assert_eq!(reader.info().contiguous_length, 0);
+    js.stop().await
+}
+
+/// Many larger blocks, downloaded as a range: deeper merkle trees, proofs spanning several
+/// subtrees, and more than one request in flight. Rust writer, JS reader.
+#[tokio::test]
+async fn a_js_reader_downloads_many_large_blocks_from_a_rust_writer() -> Result<()> {
+    let written = blocks(300, 4096);
+    let writer = rust_writer(&written).await?;
+    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let _serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned).await?;
+
+    assert_eq!(js.update_and_length().await?, 300);
+    js.download(0, 300).await?;
+    assert_eq!(js.has_and_contiguous_length(299).await?, (true, 300));
+    assert_eq!(js.blocks(0, 300).await?, written);
+    js.stop().await
+}
+
+/// The same the other way: JS writer, Rust reader downloading the range.
+#[tokio::test]
+async fn a_rust_reader_downloads_many_large_blocks_from_a_js_writer() -> Result<()> {
+    let written = blocks(300, 4096);
+    let mut js = JsPeer::writer().await?;
+    js.append(&written).await?;
+    let reader = rust_reader(js.key().await?).await?;
+    connect_rust(&mut js, &reader, Initiator::Rust, Driving::Attached).await?;
+
+    let download = reader.download(0..300);
+    tokio::time::timeout(PATIENCE, download.done())
+        .await
+        .context("the download never finished")??;
+    assert_eq!(reader.info().contiguous_length, 300);
+    assert_eq!(rust_blocks(&reader, 0, 300).await?, written);
+    js.stop().await
+}
+
+/// A Rust replica serves what it got from a JS writer to a second JS peer, after the writer
+/// has gone: Rust proving blocks and upgrades it did not sign.
+#[tokio::test]
+async fn a_rust_replica_serves_a_js_writers_blocks_to_another_js_reader() -> Result<()> {
+    let written = blocks(10, 64);
+    let mut js_writer = JsPeer::writer().await?;
+    js_writer.append(&written).await?;
+    let key = js_writer.key().await?;
+    let replica = rust_reader(key).await?;
+    connect_rust(&mut js_writer, &replica, Initiator::Rust, Driving::Attached).await?;
+    let download = replica.download(0..10);
+    tokio::time::timeout(PATIENCE, download.done())
+        .await
+        .context("the replica never finished downloading")??;
+    js_writer.disconnect().await?;
+    js_writer.stop().await?;
+
+    let mut js_reader = JsPeer::reader(&key).await?;
+    let _serving = connect_rust(&mut js_reader, &replica, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js_reader.update_and_length().await?, 10);
+    assert_eq!(js_reader.blocks(0, 10).await?, written);
+    js_reader.stop().await
+}
+
+/// A JS replica serves what it got from a Rust writer to a second Rust peer, after the
+/// writer's connection is gone.
+#[tokio::test]
+async fn a_js_replica_serves_a_rust_writers_blocks_to_another_rust_reader() -> Result<()> {
+    let written = blocks(10, 64);
+    let writer = rust_writer(&written).await?;
+    let key = writer.key_pair().public;
+    let mut js_replica = JsPeer::reader(&key).await?;
+    let serving = connect_rust(&mut js_replica, &writer, Initiator::Js, Driving::Spawned)
+        .await?
+        .expect("a spawned replicator");
+    assert_eq!(js_replica.update_and_length().await?, 10);
+    js_replica.download(0, 10).await?;
+    js_replica.disconnect().await?;
+    serving.abort();
+    drop(writer);
+
+    let reader = rust_reader(key).await?;
+    connect_rust(&mut js_replica, &reader, Initiator::Rust, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&reader, 0, 10).await?, written);
+    js_replica.stop().await
+}
+
+/// A Rust replica holding only some of the blocks serves those to a JS reader, after the
+/// writer has gone.
+#[tokio::test]
+async fn a_partial_rust_replica_serves_the_blocks_it_has_to_a_js_reader() -> Result<()> {
+    let written = blocks(10, 64);
+    let mut js_writer = JsPeer::writer().await?;
+    js_writer.append(&written).await?;
+    let key = js_writer.key().await?;
+    let replica = rust_reader(key).await?;
+    connect_rust(&mut js_writer, &replica, Initiator::Rust, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&replica, 2, 5).await?, written[2..5]);
+    js_writer.disconnect().await?;
+    js_writer.stop().await?;
+
+    let mut js_reader = JsPeer::reader(&key).await?;
+    let _serving = connect_rust(&mut js_reader, &replica, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js_reader.update_and_length().await?, 10);
+    assert_eq!(js_reader.blocks(2, 5).await?, written[2..5]);
+    js_reader.stop().await
+}
+
+/// When the JS peer goes away, the Rust side notices: its replicator for that connection ends
+/// and the peer leaves the core's peer count.
+#[tokio::test]
+async fn a_rust_writer_notices_a_js_reader_going_away() -> Result<()> {
+    let writer = rust_writer(&blocks(3, 32)).await?;
+    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned)
+        .await?
+        .expect("a spawned replicator");
+    assert_eq!(js.update_and_length().await?, 3);
+    assert_eq!(writer.peer_count(), 1);
+
+    js.stop().await?;
+    tokio::time::timeout(PATIENCE, serving)
+        .await
+        .context("the Rust replicator never ended after the JS peer went away")??;
+    assert_eq!(writer.peer_count(), 0);
+    Ok(())
+}

@@ -149,14 +149,14 @@ impl CompactEncoding for Entry {
             (Default::default(), rest)
         };
 
-        let (tree_upgrade, rest) = if flags & 2 != 0 {
+        let (tree_upgrade, rest) = if flags & 4 != 0 {
             let (x, rest) = EntryTreeUpgrade::decode(rest)?;
             (Some(x), rest)
         } else {
             (Default::default(), rest)
         };
 
-        let (bitfield, rest) = if flags & 2 != 0 {
+        let (bitfield, rest) = if flags & 8 != 0 {
             let (x, rest) = BitfieldUpdate::decode(rest)?;
             (Some(x), rest)
         } else {
@@ -172,5 +172,65 @@ impl CompactEncoding for Entry {
             },
             rest,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use compact_encoding::to_encoded_bytes;
+
+    use super::*;
+
+    /// Every combination of the four optional fields must decode back to itself. Replicated
+    /// blocks write tree nodes and a bitfield update but no tree upgrade, which is the case a
+    /// mismatch between the encode and decode flag bits broke.
+    #[test]
+    fn entry_round_trips_every_flag_combination() -> Result<(), EncodingError> {
+        for flags in 0u8..16 {
+            let entry = Entry {
+                user_data: if flags & 1 != 0 {
+                    vec!["key".to_string(), "value".to_string()]
+                } else {
+                    vec![]
+                },
+                tree_nodes: if flags & 2 != 0 {
+                    vec![Node::new(0, vec![7; 32], 174)]
+                } else {
+                    vec![]
+                },
+                tree_upgrade: (flags & 4 != 0).then(|| EntryTreeUpgrade {
+                    fork: 0,
+                    ancestors: 0,
+                    length: 1,
+                    signature: vec![9; 64].into_boxed_slice(),
+                }),
+                bitfield: (flags & 8 != 0).then_some(BitfieldUpdate {
+                    drop: false,
+                    start: 0,
+                    length: 1,
+                }),
+            };
+            let encoded = to_encoded_bytes!(&entry);
+            assert_eq!(encoded[0], flags);
+            let (decoded, rest) = Entry::decode(&encoded)?;
+            assert!(
+                rest.is_empty(),
+                "flags {flags:#04x}: {} bytes left",
+                rest.len()
+            );
+            assert_eq!(decoded.user_data, entry.user_data, "flags {flags:#04x}");
+            assert_eq!(decoded.tree_nodes, entry.tree_nodes, "flags {flags:#04x}");
+            assert_eq!(
+                decoded
+                    .tree_upgrade
+                    .map(|u| (u.fork, u.ancestors, u.length, u.signature)),
+                entry
+                    .tree_upgrade
+                    .map(|u| (u.fork, u.ancestors, u.length, u.signature)),
+                "flags {flags:#04x}"
+            );
+            assert_eq!(decoded.bitfield, entry.bitfield, "flags {flags:#04x}");
+        }
+        Ok(())
     }
 }
