@@ -23,8 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `HypercoreBuilder::manifest` makes a core whose key is its manifest's hash, as JS hypercore 11
   and corestore 7 do by default. It signs and verifies as JS does, checked byte for byte against
   JS hypercore 11.42.0. Given a manifest and no key pair, the core is a read-only replica. One
-  signer only: multiple signers, `allow_patch`, prologues and version 0 manifests are errors.
+  signer, a prologue, or both: multiple signers, `allow_patch` and version 0 manifests are errors.
   Without a manifest, cores are compat as before.
+* Prologues, as in JS hypercore 11: a core's first blocks verified by their tree hash in the
+  manifest, without a signature. A manifest with a prologue and no signer makes a core no one can
+  change, whose key follows from its contents alone. `Hypercore::copy_prologue` (JS
+  `core.copyPrologue`) gives such a core its blocks from another core, and `Hypercore::tree_hash`
+  (JS `core.treeHash()`) gives the hash a prologue names. Replicates both ways with JS hypercore
+  11.42.0, with and without a signer after the prologue (`tests/js_replication.rs`).
 * `HypercoreBuilder::key` makes a read-only replica from a core's key alone, whichever kind of core
   it is, like JS `new Hypercore(storage, key)`. Peers exchange manifests as JS hypercore 11 does:
   the replica asks for the manifest along with its first upgrade, checks it against the key, and

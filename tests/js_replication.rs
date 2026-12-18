@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hypercore::{
-    Hypercore, HypercoreBuilder, Manifest, PartialKeypair, Storage, generate_signing_key,
+    Hypercore, HypercoreBuilder, Manifest, PartialKeypair, Prologue, Storage, generate_signing_key,
 };
 use hypercore_handshake::{
     Cipher, CipherTrait,
@@ -652,5 +652,126 @@ async fn a_js_11_compat_writer_replicates_by_key_to_a_rust_reader() -> Result<()
         .manifest()
         .context("the core is known to be compat")?;
     assert_eq!(manifest.signers[0].public_key, key);
+    js.stop().await
+}
+
+/// A JS hypercore 11 core without a signer, holding a prologue copied from a JS writer's blocks,
+/// replicates to a Rust reader that has only its key.
+#[tokio::test]
+async fn a_js_11_core_without_a_signer_replicates_by_key_to_a_rust_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let mut js = JsPeer::writer_11().await?;
+    js.append(&written).await?;
+    js.text(
+        "const source = core;
+const prologue = { hash: await source.treeHash(), length: source.length };
+core = new Hypercore(require('path').join(storage, 'fixed'), { manifest: { prologue } });
+await core.ready();
+await core.core.copyPrologue(source.state);
+await source.close();
+output('')",
+    )
+    .await?;
+    let key = js.key().await?;
+    let reader = rust_reader(key).await?;
+    connect_rust(&mut js, &reader, Initiator::Rust, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&reader, 0, 5).await?, written);
+    let manifest = reader.manifest().context("the manifest was not learned")?;
+    assert!(manifest.signers.is_empty());
+    assert_eq!(manifest.prologue.map(|prologue| prologue.length), Some(5));
+    js.stop().await
+}
+
+/// A Rust core without a signer has the key JS gives the same prologue, and replicates to a JS
+/// hypercore 11 reader that has only that key.
+#[tokio::test]
+async fn a_rust_core_without_a_signer_replicates_by_key_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let source = rust_writer(&written).await?;
+    let manifest = Manifest {
+        quorum: 0,
+        signers: vec![],
+        prologue: Some(Prologue {
+            hash: source.tree_hash(),
+            length: 5,
+        }),
+        ..Manifest::default_signer([0; 32])
+    };
+    let core = HypercoreBuilder::new(Storage::new_memory().await?)
+        .manifest(manifest)
+        .build()
+        .await?;
+    core.copy_prologue(&source).await?;
+
+    let mut js = JsPeer::reader_11(&core.key()).await?;
+    let _serving = connect_rust(&mut js, &core, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js.update_and_length().await?, 5);
+    assert_eq!(js.blocks(0, 5).await?, written);
+    js.stop().await
+}
+
+/// A core whose signer appended blocks after its prologue serves all of them to a JS reader.
+#[tokio::test]
+async fn a_rust_core_with_a_signer_and_a_prologue_replicates_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let source = rust_writer(&written[..2]).await?;
+    let signing_key = generate_signing_key();
+    let public = signing_key.verifying_key();
+    let manifest = Manifest {
+        prologue: Some(Prologue {
+            hash: source.tree_hash(),
+            length: 2,
+        }),
+        ..Manifest::default_signer(public.to_bytes())
+    };
+    let core = HypercoreBuilder::new(Storage::new_memory().await?)
+        .manifest(manifest)
+        .key_pair(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        })
+        .build()
+        .await?;
+    core.copy_prologue(&source).await?;
+    for block in &written[2..] {
+        core.append(block).await?;
+    }
+
+    let mut js = JsPeer::reader_11(&core.key()).await?;
+    let _serving = connect_rust(&mut js, &core, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js.blocks(0, 5).await?, written);
+    assert_eq!(js.length().await?, 5);
+    js.stop().await
+}
+
+/// The other way round. JS answers a request for everything with just the prologue first, so the
+/// Rust reader must ask again for the rest.
+#[tokio::test]
+async fn a_js_11_core_with_a_signer_and_a_prologue_replicates_to_a_rust_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let mut js = JsPeer::writer_11().await?;
+    js.append(&written[..2]).await?;
+    let hex: Vec<String> = written[2..]
+        .iter()
+        .map(|block| format!("'{}'", data_encoding::HEXLOWER.encode(block)))
+        .collect();
+    js.text(&format!(
+        "const source = core;
+const keyPair = require('hypercore-crypto').keyPair();
+const prologue = {{ hash: await source.treeHash(), length: source.length }};
+const manifest = {{ signers: [{{ publicKey: keyPair.publicKey }}], prologue }};
+core = new Hypercore(require('path').join(storage, 'signed'), {{ manifest, keyPair }});
+await core.ready();
+await core.core.copyPrologue(source.state);
+await source.close();
+for (const block of [{}]) await core.append(Buffer.from(block, 'hex'));
+output('')",
+        hex.join(", ")
+    ))
+    .await?;
+    let key = js.key().await?;
+    let reader = rust_reader(key).await?;
+    connect_rust(&mut js, &reader, Initiator::Rust, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&reader, 0, 5).await?, written);
     js.stop().await
 }

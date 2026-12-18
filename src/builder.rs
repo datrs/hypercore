@@ -88,7 +88,14 @@ impl HypercoreBuilder {
     /// The key pair must be the manifest's signer. Without one the core is read-only, a replica of
     /// the core the manifest describes. Building fails if the storage already holds another core,
     /// or if the manifest needs something not supported yet: only version 1 and 2 manifests with
-    /// one signer, and no `allow_patch` or `prologue`, are.
+    /// one signer, a prologue, or both, and no `allow_patch`, are.
+    ///
+    /// A manifest with a [`Prologue`] and no signer makes a core that holds just the prologue's
+    /// blocks, which no one can change. It takes no key pair, and gets its blocks from peers or
+    /// from [`Hypercore::copy_prologue`].
+    ///
+    /// [`Prologue`]: crate::Prologue
+    /// [`Hypercore::copy_prologue`]: crate::Hypercore::copy_prologue
     pub fn manifest(mut self, manifest: Manifest) -> Self {
         self.options.manifest = Some(manifest);
         self
