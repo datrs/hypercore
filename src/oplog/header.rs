@@ -38,9 +38,9 @@ impl Header {
     /// The header of a new core identified by the hash of `manifest`.
     pub(crate) fn with_manifest(
         manifest: Manifest,
-        key_pair: PartialKeypair,
+        key_pair: Option<PartialKeypair>,
     ) -> Result<Self, EncodingError> {
-        Ok(Self::new(manifest.hash()?, Some(manifest), Some(key_pair)))
+        Ok(Self::new(manifest.hash()?, Some(manifest), key_pair))
     }
 
     /// The header of a new read-only replica of the core with this `key`, about which nothing else

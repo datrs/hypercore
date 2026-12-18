@@ -1422,6 +1422,21 @@ fn verify_upgrade(
     verifier: Option<&Verifier>,
     changeset: &mut MerkleTreeChangeset,
 ) -> Result<bool, HypercoreError> {
+    let prologue = verifier.and_then(Verifier::prologue);
+    // The prologue's hash says nothing about part of its tree, so a peer must send all of it.
+    if let Some(prologue) = prologue
+        && upgrade.start < prologue.length
+        && (upgrade.start != 0 || upgrade.length < prologue.length)
+    {
+        return Err(HypercoreError::InvalidOperation {
+            context: format!(
+                "An upgrade of blocks {}..{} does not cover the prologue of {}",
+                upgrade.start,
+                upgrade.start + upgrade.length,
+                prologue.length
+            ),
+        });
+    }
     let mut q = if let Some(block_root) = block_root {
         NodeQueue::new(upgrade.nodes.clone(), Some(block_root.clone()))
     } else {
@@ -1451,6 +1466,15 @@ fn verify_upgrade(
         }
         changeset.append_root(q.shift(iter.index())?, &mut iter);
         iter.next_tree();
+    }
+    // Before additional nodes take the tree past the prologue, where only its signature is checked.
+    if let Some(prologue) = prologue
+        && changeset.length == prologue.length
+        && *changeset.hash() != prologue.hash
+    {
+        return Err(HypercoreError::InvalidChecksum {
+            context: "The upgrade does not hash to the core's prologue".to_string(),
+        });
     }
     let extra = &upgrade.additional_nodes;
 

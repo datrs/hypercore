@@ -237,6 +237,18 @@ impl Hypercore {
         self.inner.event_subscribe()
     }
 
+    /// The hash of the core's merkle tree at its current length, which a [`Prologue`] names to
+    /// fix a core's first blocks. JS `core.treeHash()`.
+    ///
+    /// [`Prologue`]: crate::Prologue
+    pub fn tree_hash(&self) -> [u8; 32] {
+        let tree_hash = hypercore_schema::Hash::tree(&ininner!(self).tree.roots);
+        tree_hash
+            .as_bytes()
+            .try_into()
+            .expect("a BLAKE2b-256 hash is 32 bytes")
+    }
+
     /// Check if core has the block at the given `index` locally
     #[instrument(ret, skip(self))]
     pub fn has(&self, index: u64) -> bool {
@@ -382,6 +394,63 @@ impl Hypercore {
     #[instrument(skip_all)]
     pub async fn verify_and_apply_proof(&self, proof: Proof) -> Result<bool, HypercoreError> {
         self.inner.verify_and_apply_proof(proof).await
+    }
+
+    /// Give a core whose manifest has a prologue the blocks it covers, from `source`, whose first
+    /// blocks must hash to the prologue. Only this way, or from peers, can a core without a signer
+    /// get its blocks. JS `core.copyPrologue`.
+    ///
+    /// # Errors
+    ///
+    /// [`HypercoreError::BadArgument`] if this core has no prologue or `source` is shorter than it,
+    /// and [`HypercoreError::InvalidChecksum`] if `source`'s blocks do not hash to it.
+    #[instrument(err, skip_all)]
+    pub async fn copy_prologue(&self, source: &Hypercore) -> Result<(), HypercoreError> {
+        let prologue = (ininner!(self).verifier.as_ref())
+            .and_then(|verifier| verifier.prologue().cloned())
+            .ok_or_else(|| HypercoreError::BadArgument {
+                context: "Only a core with a prologue can copy one".to_string(),
+            })?;
+        if source.info().length < prologue.length {
+            return Err(HypercoreError::BadArgument {
+                context: format!(
+                    "The source has {} blocks, fewer than the prologue's {}",
+                    source.info().length,
+                    prologue.length
+                ),
+            });
+        }
+        for index in 0..prologue.length {
+            if self.has(index) {
+                continue;
+            }
+            let upgrade = (self.info().length < prologue.length).then_some(RequestUpgrade {
+                start: 0,
+                length: prologue.length,
+            });
+            let block = RequestBlock {
+                index,
+                nodes: self.missing_nodes(index).await?,
+            };
+            let mut proof = (source
+                .create_proof(Some(block), None, None, upgrade)
+                .await?)
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: format!("The source has no proof of block {index}"),
+                })?;
+            // As in JS, the copy has its own history, which its prologue proves without a
+            // signature.
+            proof.fork = 0;
+            if let Some(upgrade) = proof.upgrade.as_mut() {
+                upgrade.signature.clear();
+            }
+            if !self.verify_and_apply_proof(proof).await? {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!("Could not copy block {index} of the prologue"),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Used to fill the nodes field of a `RequestBlock` during

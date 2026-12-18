@@ -1,6 +1,6 @@
 use hypercore::{
-    GetOptions, Hypercore, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage,
-    generate_signing_key,
+    GetOptions, Hypercore, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Prologue,
+    Storage, generate_signing_key,
     replication::{Replicator, UpdateOptions},
 };
 use hypercore_handshake::{
@@ -1518,4 +1518,206 @@ async fn peer_block_counts_follow_a_download() {
     reader_replication.abort();
     wait_until("the reader is gone", || counts(0..10).is_empty()).await;
     writer_replication.abort();
+}
+
+/// The prologue that fixes `source`'s blocks as they are now.
+fn prologue_of(source: &Hypercore) -> Prologue {
+    Prologue {
+        hash: source.tree_hash(),
+        length: source.info().length,
+    }
+}
+
+/// The manifest of a core that holds `prologue` and nothing else, as JS hypercore 11 makes from
+/// `{ prologue }`.
+fn manifest_without_a_signer(prologue: Prologue) -> Manifest {
+    Manifest {
+        quorum: 0,
+        signers: vec![],
+        prologue: Some(prologue),
+        ..Manifest::default_signer([0; 32])
+    }
+}
+
+async fn make_core_from_manifest(storage: Storage, manifest: &Manifest) -> Hypercore {
+    HypercoreBuilder::new(storage)
+        .manifest(manifest.clone())
+        .build()
+        .await
+        .unwrap()
+}
+
+/// Every block of `server`'s core, read by `reader` while the two replicate.
+async fn get_all_via_attached_replicator(server: &Hypercore, reader: &Hypercore) -> Vec<Vec<u8>> {
+    let (server_stream, reader_stream) = connected_pair();
+    let server_replication = tokio::spawn(server.replicate(server_stream));
+    reader.attach_replicator(reader.replicate(reader_stream));
+    let mut blocks = vec![];
+    for index in 0..server.info().length {
+        let block = tokio::time::timeout(Duration::from_secs(5), reader.get(index))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for block {index}"))
+            .unwrap();
+        blocks.push(block.unwrap_or_else(|| panic!("block {index} is missing")));
+    }
+    server_replication.abort();
+    blocks
+}
+
+async fn blocks_of(core: &Hypercore) -> Vec<Vec<u8>> {
+    let mut blocks = vec![];
+    for index in 0..core.info().length {
+        let options = GetOptions::without_waiting();
+        blocks.push(
+            core.get_with_options(index, options)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    blocks
+}
+
+/// A core without a signer gets its blocks from another core that has them, and no one can add to
+/// them.
+#[tokio::test]
+async fn a_core_without_a_signer_holds_the_prologue_it_copies() {
+    let (source, _) = make_writer_reader(&[b"a", b"b", b"c"]).await;
+    let manifest = manifest_without_a_signer(prologue_of(&source));
+    let core = make_core_from_manifest(Storage::new_memory().await.unwrap(), &manifest).await;
+    assert_eq!(core.key(), manifest.hash().unwrap());
+    assert!(core.key_pair().is_none());
+    assert_eq!(core.info().length, 0);
+
+    core.copy_prologue(&source).await.unwrap();
+    assert_eq!(blocks_of(&core).await, [b"a", b"b", b"c"]);
+    assert_eq!(core.info().contiguous_length, 3);
+    assert!(!core.info().writeable);
+    assert!(matches!(
+        core.append(b"d").await,
+        Err(HypercoreError::NotWritable)
+    ));
+
+    // The copy is its own, and copying again changes nothing.
+    source.append(b"d").await.unwrap();
+    core.copy_prologue(&source).await.unwrap();
+    assert_eq!(core.info().length, 3);
+}
+
+#[tokio::test]
+async fn a_prologue_is_copied_only_from_the_blocks_it_names() {
+    let (source, _) = make_writer_reader(&[b"a", b"b", b"c"]).await;
+    let manifest = manifest_without_a_signer(prologue_of(&source));
+    let core = make_core_from_manifest(Storage::new_memory().await.unwrap(), &manifest).await;
+
+    let (other, _) = make_writer_reader(&[b"a", b"b", b"x"]).await;
+    let error = core.copy_prologue(&other).await.unwrap_err();
+    assert!(
+        matches!(error, HypercoreError::InvalidChecksum { .. }),
+        "{error}"
+    );
+    let (shorter, _) = make_writer_reader(&[b"a", b"b"]).await;
+    let error = core.copy_prologue(&shorter).await.unwrap_err();
+    assert!(
+        matches!(error, HypercoreError::BadArgument { .. }),
+        "{error}"
+    );
+    let error = other.copy_prologue(&source).await.unwrap_err();
+    assert!(
+        matches!(error, HypercoreError::BadArgument { .. }),
+        "{error}"
+    );
+
+    // Part of the prologue cannot be checked against its hash.
+    let part = hypercore_schema::RequestUpgrade {
+        start: 0,
+        length: 2,
+    };
+    let proof = source.create_proof(None, None, None, Some(part)).await;
+    let error = core
+        .verify_and_apply_proof(proof.unwrap().unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, HypercoreError::InvalidOperation { .. }),
+        "{error}"
+    );
+    assert_eq!(core.info().length, 0);
+}
+
+/// Peers get a core without a signer from its key alone, as they do any other.
+#[tokio::test]
+async fn a_core_without_a_signer_replicates_to_readers_with_only_its_key() {
+    let (source, _) = make_writer_reader(&[b"a", b"b", b"c"]).await;
+    let manifest = manifest_without_a_signer(prologue_of(&source));
+    let core = make_core_from_manifest(Storage::new_memory().await.unwrap(), &manifest).await;
+    core.copy_prologue(&source).await.unwrap();
+
+    let reader = make_key_only_reader(Storage::new_memory().await.unwrap(), core.key()).await;
+    assert_eq!(
+        get_all_via_attached_replicator(&core, &reader).await,
+        [b"a", b"b", b"c"]
+    );
+    assert_eq!(reader.manifest(), Some(manifest.clone()));
+    let second_reader =
+        make_key_only_reader(Storage::new_memory().await.unwrap(), core.key()).await;
+    assert_eq!(
+        get_all_via_attached_replicator(&reader, &second_reader).await,
+        [b"a", b"b", b"c"]
+    );
+}
+
+#[tokio::test]
+async fn a_core_without_a_signer_reopens_from_disk() {
+    let (source, _) = make_writer_reader(&[b"a", b"b"]).await;
+    let manifest = manifest_without_a_signer(prologue_of(&source));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let storage = || async { Storage::new_disk(&path, false).await.unwrap() };
+    let core = make_core_from_manifest(storage().await, &manifest).await;
+    core.copy_prologue(&source).await.unwrap();
+    drop(core);
+
+    let reopened = HypercoreBuilder::new(storage().await)
+        .open(true)
+        .build()
+        .await
+        .unwrap();
+    assert_eq!(reopened.key(), manifest.hash().unwrap());
+    assert_eq!(reopened.manifest(), Some(manifest));
+    assert_eq!(blocks_of(&reopened).await, [b"a", b"b"]);
+}
+
+/// With a signer as well, the core can go on after its prologue, but not start before it.
+#[tokio::test]
+async fn a_signer_appends_after_the_prologue() {
+    let (source, _) = make_writer_reader(&[b"a", b"b"]).await;
+    let signing_key = generate_signing_key();
+    let public = signing_key.verifying_key();
+    let manifest = Manifest {
+        prologue: Some(prologue_of(&source)),
+        ..Manifest::default_signer(public.to_bytes())
+    };
+    let core = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
+        .manifest(manifest.clone())
+        .key_pair(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        })
+        .build()
+        .await
+        .unwrap();
+    let error = core.append(b"too early").await.unwrap_err();
+    assert!(
+        matches!(error, HypercoreError::InvalidOperation { .. }),
+        "{error}"
+    );
+
+    core.copy_prologue(&source).await.unwrap();
+    core.append(b"c").await.unwrap();
+    let reader = make_key_only_reader(Storage::new_memory().await.unwrap(), core.key()).await;
+    assert_eq!(
+        get_all_via_attached_replicator(&core, &reader).await,
+        [b"a", b"b", b"c"]
+    );
 }

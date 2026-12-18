@@ -45,7 +45,7 @@ pub(crate) struct HypercoreInnerInner {
 
 /// The header a new core starts with: a replica that knows nothing but its `key` if given,
 /// otherwise compat unless `manifest` is given. With a `manifest` and no `key_pair` the core is
-/// read-only.
+/// read-only, as is one whose manifest has no signer and so takes no key pair.
 fn new_header(
     key: Option<[u8; 32]>,
     key_pair: Option<PartialKeypair>,
@@ -69,15 +69,19 @@ fn new_header(
         })));
     };
     let signer = Verifier::new(&manifest.hash()?, &manifest)?.signer();
-    let key_pair = key_pair.unwrap_or(PartialKeypair {
-        public: signer,
-        secret: None,
-    });
-    if key_pair.public != signer {
-        return Err(HypercoreError::BadArgument {
-            context: "The key pair is not the manifest's signer".to_string(),
-        });
-    }
+    let key_pair = match (signer, key_pair) {
+        (None, None) => None,
+        (Some(signer), None) => Some(PartialKeypair {
+            public: signer,
+            secret: None,
+        }),
+        (Some(signer), Some(key_pair)) if key_pair.public == signer => Some(key_pair),
+        (_, Some(_)) => {
+            return Err(HypercoreError::BadArgument {
+                context: "The key pair is not the manifest's signer".to_string(),
+            });
+        }
+    };
     Ok(Header::with_manifest(manifest, key_pair)?)
 }
 
