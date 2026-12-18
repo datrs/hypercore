@@ -14,9 +14,11 @@ Key characteristics:
 
 The original JavaScript implementation of hypercore is located in  `/home/blake/git/hyper/js/hypercore/.`.
 
-We target JS hypercore **v10.31.10** (the tag that checkout is on) for feature parity. Newer JS
-releases are fair game for better implementations and bug fixes; catching up to newer JS
-*features* is deferred until the hrss proof of concept works.
+We are moving from JS hypercore **v10.31.10** (the tag that checkout is on) to compatibility with
+JS hypercore **11**, so that a Rust hyperdrive can interoperate with the latest JS hyperdrive
+(13.x, on hypercore 11 and corestore 7). Hypercore 11 sources are at the `v11.*` tags of the
+same checkout. The on-disk format stays hypercore 10's for now; the wire protocol and manifests
+follow 11. `tests/js` installs both: `hypercore` (10.31.12) and `hypercore-v11`.
 
 ## Building and Testing
 
@@ -90,8 +92,7 @@ Replication works by creating proofs in a source hypercore and verifying/applyin
 
 ### Key Modules
 
-- **crypto/**: Cryptographic operations (signing, verification, hashing) using ed25519-dalek and blake2
-- **encoding.rs**: Compact binary encoding utilities
+- **crypto/**: Cryptographic operations (signing, verification, hashing) using ed25519-dalek and blake2; `Manifest` itself is in `hypercore_schema`, `verifier.rs` signs and verifies tree heads by a core's key and manifest
 - **builder.rs**: Fluent API for constructing Hypercore instances
 - **common/**: Shared types including error types, store definitions, and internal utilities
 
@@ -119,7 +120,8 @@ Tests are organized in:
 - `tests/core.rs`: Core functionality tests
 - `tests/model.rs`: Property-based tests using `proptest`
 - `tests/js_interop.rs`: Javascript interoperability verification (on-disk format)
-- `tests/js_replication.rs`: live replication against JS hypercore over TCP, many scenarios
+- `tests/js_replication.rs`: live replication against JS hypercore 10 and 11 over TCP, many scenarios
+- `tests/js_manifest.rs`: manifest encoding, hashing and core signatures against JS hypercore 11
 - `tests/common/`: Shared test utilities
 - `tests/js/`: Javascript test harness code
 
