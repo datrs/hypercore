@@ -503,7 +503,8 @@ impl MerkleTree {
                     length: upgrade.length,
                     nodes: p.upgrade.expect("nodes need to be set"),
                     additional_nodes: p.additional_upgrade.unwrap_or_default(),
-                    signature: signature.expect("signature needs to be set").to_vec(),
+                    // A core holding only its prologue has none, and JS sends it as empty too.
+                    signature: signature.map(<[u8]>::to_vec).unwrap_or_default(),
                 })
             } else {
                 None
