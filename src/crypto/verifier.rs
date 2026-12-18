@@ -3,7 +3,7 @@ use compact_encoding::{CompactEncoding, EncodingError, as_array, take_array, to_
 use ed25519_dalek::{SIGNATURE_LENGTH, Signature, SigningKey, VerifyingKey};
 
 use super::{
-    Manifest,
+    Manifest, Prologue,
     hash::{compat_tree_signable, tree_signable},
     sign, verify,
 };
@@ -13,11 +13,14 @@ use crate::HypercoreError;
 const ONLY_SIGNER: u64 = 0;
 const NO_PATCH: u64 = 0;
 
-/// Signs and verifies tree heads for one core, which must have a single signer.
+/// Signs and verifies tree heads for one core, which has a single signer, a prologue, or both.
 #[derive(Debug, Clone)]
 pub(crate) struct Verifier {
-    signer: VerifyingKey,
+    /// None for a core that holds only its prologue, which no one can sign.
+    signer: Option<VerifyingKey>,
     scheme: SignatureScheme,
+    /// The tree the core's first blocks must hash to, which then needs no signature.
+    prologue: Option<Prologue>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,22 +37,38 @@ impl Verifier {
     /// The verifier for the core with this `key` and `manifest`. Fails if they do not belong
     /// together, or if the manifest needs something not implemented yet.
     pub(crate) fn new(key: &[u8; 32], manifest: &Manifest) -> Result<Self, HypercoreError> {
-        let scheme = if manifest.is_compat(key) {
-            SignatureScheme::Compat
+        let (scheme, prologue) = if manifest.is_compat(key) {
+            // As in JS, a compat core's manifest has nothing but its signer.
+            (SignatureScheme::Compat, None)
         } else if manifest.hash()? == *key {
             check_supported(manifest)?;
-            SignatureScheme::ManifestHash(*key)
+            (
+                SignatureScheme::ManifestHash(*key),
+                manifest.prologue.clone(),
+            )
         } else {
             return Err(bad_argument("The manifest does not hash to the core's key"));
         };
-        let signer = VerifyingKey::from_bytes(&manifest.signers[0].public_key)
+        let signer = manifest
+            .signers
+            .first()
+            .map(|signer| VerifyingKey::from_bytes(&signer.public_key))
+            .transpose()
             .map_err(|_| bad_argument("The manifest signer's public key is not valid"))?;
-        Ok(Self { signer, scheme })
+        Ok(Self {
+            signer,
+            scheme,
+            prologue,
+        })
     }
 
-    /// The public key of the core's one signer.
-    pub(crate) fn signer(&self) -> VerifyingKey {
+    /// The public key of the core's one signer, if it has one.
+    pub(crate) fn signer(&self) -> Option<VerifyingKey> {
         self.signer
+    }
+
+    pub(crate) fn prologue(&self) -> Option<&Prologue> {
+        self.prologue.as_ref()
     }
 
     /// Signs the tree with this root `tree_hash`. Fails if `signing_key` is not the signer's.
@@ -60,8 +79,18 @@ impl Verifier {
         length: u64,
         fork: u64,
     ) -> Result<Box<[u8]>, HypercoreError> {
-        if signing_key.verifying_key() != self.signer {
+        if Some(signing_key.verifying_key()) != self.signer {
             return Err(bad_argument("The key pair is not the manifest's signer"));
+        }
+        if let Some(prologue) = &self.prologue
+            && length < prologue.length
+        {
+            return Err(HypercoreError::InvalidOperation {
+                context: format!(
+                    "A core of {length} blocks would be shorter than its prologue of {}",
+                    prologue.length
+                ),
+            });
         }
         let signature = sign(signing_key, &self.signable(tree_hash, length, fork)?).to_bytes();
         match self.scheme {
@@ -70,7 +99,9 @@ impl Verifier {
         }
     }
 
-    /// Checks a signature made by [`Verifier::sign`], here or in JS.
+    /// Checks a signature made by [`Verifier::sign`], here or in JS. A tree as long as the
+    /// prologue needs none, only the prologue's hash, unless it has forked. JS
+    /// `Verifier.verify`.
     pub(crate) fn verify(
         &self,
         signature: &[u8],
@@ -78,6 +109,31 @@ impl Verifier {
         length: u64,
         fork: u64,
     ) -> Result<(), HypercoreError> {
+        if let Some(prologue) = &self.prologue
+            && length <= prologue.length
+        {
+            if length < prologue.length {
+                return Err(HypercoreError::InvalidSignature {
+                    context: format!(
+                        "A tree of {length} blocks is shorter than the prologue of {}",
+                        prologue.length
+                    ),
+                });
+            }
+            if tree_hash != prologue.hash {
+                return Err(HypercoreError::InvalidChecksum {
+                    context: "The tree does not hash to the core's prologue".to_string(),
+                });
+            }
+            if fork == 0 {
+                return Ok(());
+            }
+        }
+        let Some(signer) = &self.signer else {
+            return Err(HypercoreError::InvalidSignature {
+                context: "A core without a signer cannot change after its prologue".to_string(),
+            });
+        };
         let signature = match self.scheme {
             SignatureScheme::Compat => as_array::<SIGNATURE_LENGTH>(signature).copied(),
             SignatureScheme::ManifestHash(_) => inflate_single_signature(signature),
@@ -86,7 +142,7 @@ impl Verifier {
             context: format!("Could not parse signature: {error}"),
         })?;
         verify(
-            &self.signer,
+            signer,
             &self.signable(tree_hash, length, fork)?,
             Some(&Signature::from_bytes(&signature)),
         )
@@ -109,14 +165,15 @@ impl Verifier {
 
 /// Errors for what JS verifies and we do not yet.
 fn check_supported(manifest: &Manifest) -> Result<(), HypercoreError> {
+    let one_signer = manifest.signers.len() == 1 && manifest.quorum == 1;
+    let only_a_prologue =
+        manifest.signers.is_empty() && manifest.quorum == 0 && manifest.prologue.is_some();
     let unsupported = if manifest.version == 0 {
         "version 0 manifests on a non-compat core"
-    } else if manifest.signers.len() != 1 || manifest.quorum != 1 {
-        "manifests without exactly one signer and a quorum of 1"
+    } else if !one_signer && !only_a_prologue {
+        "manifests without either one signer and a quorum of 1, or no signer and a prologue"
     } else if manifest.allow_patch {
         "manifests with allow_patch"
-    } else if manifest.prologue.is_some() {
-        "manifests with a prologue"
     } else {
         return Ok(());
     };
@@ -247,11 +304,10 @@ mod tests {
                 allow_patch: true,
                 ..single.clone()
             },
+            // Nothing could ever verify.
             Manifest {
-                prologue: Some(Prologue {
-                    hash: [7; 32],
-                    length: 1,
-                }),
+                quorum: 0,
+                signers: vec![],
                 ..single
             },
         ];
@@ -259,5 +315,72 @@ mod tests {
             let error = Verifier::new(&manifest.hash().unwrap(), &manifest).unwrap_err();
             assert!(error.to_string().contains("Not supported yet"), "{error}");
         }
+    }
+
+    fn prologue_manifest(signer: Option<&SigningKey>) -> Manifest {
+        let prologue = Some(Prologue {
+            hash: TREE_HASH,
+            length: 3,
+        });
+        match signer {
+            Some(signer) => Manifest {
+                prologue,
+                ..Manifest::default_signer(signer.verifying_key().to_bytes())
+            },
+            None => Manifest {
+                quorum: 0,
+                signers: vec![],
+                prologue,
+                ..Manifest::default_signer([0; 32])
+            },
+        }
+    }
+
+    fn verifier_of(manifest: &Manifest) -> Verifier {
+        Verifier::new(&manifest.hash().unwrap(), manifest).unwrap()
+    }
+
+    /// As in JS: a tree as long as the prologue needs only its hash, and no signature unless it
+    /// has forked. Without a signer nothing else verifies.
+    #[test]
+    fn a_prologue_proves_its_tree_without_a_signature() {
+        let verifier = verifier_of(&prologue_manifest(None));
+        assert_eq!(verifier.signer(), None);
+        verifier.verify(&[], &TREE_HASH, 3, 0).unwrap();
+        verifier.verify(&[], &[6; 32], 3, 0).unwrap_err();
+        verifier.verify(&[], &TREE_HASH, 2, 0).unwrap_err();
+        verifier.verify(&[], &TREE_HASH, 3, 1).unwrap_err();
+        verifier.verify(&[], &TREE_HASH, 4, 0).unwrap_err();
+        verifier
+            .sign(&generate_signing_key(), &TREE_HASH, 3, 0)
+            .unwrap_err();
+    }
+
+    /// A core with a signer as well can go on after its prologue, but not end before it.
+    #[test]
+    fn a_signer_signs_from_the_prologue_on() {
+        let signing_key = generate_signing_key();
+        let verifier = verifier_of(&prologue_manifest(Some(&signing_key)));
+        verifier.sign(&signing_key, &TREE_HASH, 2, 0).unwrap_err();
+        for length in [3, 4] {
+            let signature = verifier.sign(&signing_key, &TREE_HASH, length, 0).unwrap();
+            verifier.verify(&signature, &TREE_HASH, length, 0).unwrap();
+        }
+        verifier.verify(&[], &TREE_HASH, 4, 0).unwrap_err();
+        // A fork of the prologue's length needs the signature, and the hash.
+        let signature = verifier.sign(&signing_key, &TREE_HASH, 3, 1).unwrap();
+        verifier.verify(&signature, &TREE_HASH, 3, 1).unwrap();
+        verifier.verify(&[], &TREE_HASH, 3, 1).unwrap_err();
+        verifier.verify(&signature, &[6; 32], 3, 1).unwrap_err();
+    }
+
+    /// A compat core's key is its signer, whatever else its manifest has, as in JS.
+    #[test]
+    fn a_compat_core_has_no_prologue() {
+        let signing_key = generate_signing_key();
+        let manifest = prologue_manifest(Some(&signing_key));
+        let public_key = signing_key.verifying_key().to_bytes();
+        let verifier = Verifier::new(&public_key, &manifest).unwrap();
+        assert!(verifier.prologue().is_none());
     }
 }
