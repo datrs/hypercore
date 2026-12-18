@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change, whose key follows from its contents alone. `Hypercore::copy_prologue` (JS
   `core.copyPrologue`) gives such a core its blocks from another core, and `Hypercore::tree_hash`
   (JS `core.treeHash()`) gives the hash a prologue names. Replicates both ways with JS hypercore
-  11.42.0, with and without a signer after the prologue (`tests/js_replication.rs`).
+  11.42.0, with and without a signer after the prologue (`tests/js_replication.rs`). A core
+  holding only its prologue serves an empty signature, as JS does.
 * `HypercoreBuilder::key` makes a read-only replica from a core's key alone, whichever kind of core
   it is, like JS `new Hypercore(storage, key)`. Peers exchange manifests as JS hypercore 11 does:
   the replica asks for the manifest along with its first upgrade, checks it against the key, and

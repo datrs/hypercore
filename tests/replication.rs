@@ -1721,3 +1721,29 @@ async fn a_signer_appends_after_the_prologue() {
         [b"a", b"b", b"c"]
     );
 }
+
+/// A replica keeps a core without a signer on disk, and serves it once reopened from its key, as a
+/// seeder that restarts does.
+#[tokio::test]
+async fn a_replica_of_a_core_without_a_signer_serves_it_after_reopening() {
+    let (source, _) = make_writer_reader(&[b"a", b"b", b"c"]).await;
+    let manifest = manifest_without_a_signer(prologue_of(&source));
+    let core = make_core_from_manifest(Storage::new_memory().await.unwrap(), &manifest).await;
+    core.copy_prologue(&source).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let storage = || async { Storage::new_disk(&path, false).await.unwrap() };
+    let replica = make_key_only_reader(storage().await, core.key()).await;
+    get_all_via_attached_replicator(&core, &replica).await;
+    drop(replica);
+
+    let reopened = make_key_only_reader(storage().await, core.key()).await;
+    assert_eq!(reopened.manifest(), Some(manifest));
+    assert_eq!(reopened.info().length, 3);
+    let reader = make_key_only_reader(Storage::new_memory().await.unwrap(), core.key()).await;
+    assert_eq!(
+        get_all_via_attached_replicator(&reopened, &reader).await,
+        [b"a", b"b", b"c"]
+    );
+}
