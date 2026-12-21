@@ -443,6 +443,8 @@ impl Hypercore {
             proof.fork = 0;
             if let Some(upgrade) = proof.upgrade.as_mut() {
                 upgrade.signature.clear();
+                // These lead to the source's blocks after the prologue, which it does not prove.
+                upgrade.additional_nodes.clear();
             }
             if !self.verify_and_apply_proof(proof).await? {
                 return Err(HypercoreError::InvalidOperation {
