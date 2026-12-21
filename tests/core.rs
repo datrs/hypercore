@@ -398,3 +398,35 @@ async fn contiguous_length_after_clearing_a_block_survives_reopening() -> Result
     }
     Ok(())
 }
+
+/// A page of the bitfield covers 32,768 blocks. Opening more than one used to panic, and opening
+/// one also set bits in the pages after it.
+#[tokio::test]
+async fn which_blocks_are_stored_survives_reopening_a_core_of_many_blocks() -> Result<()> {
+    const PAGE: u64 = 32768;
+    for length in [10_000, PAGE, 2 * PAGE + 100] {
+        let dir = Builder::new().prefix("many_blocks").tempdir()?;
+        let path = dir.path().to_string_lossy().to_string();
+        let mut core = create_hypercore(&path).await?;
+        core.append_batch(vec![b"x"; length as usize]).await?;
+        core.clear(length - 10, length - 9).await?;
+        // Only every fourth change writes the bitfield to its own file.
+        for _ in 0..4 {
+            core.append(b"y").await?;
+        }
+        let info = core.info();
+        drop(core);
+
+        let reopened = open_hypercore(&path).await?;
+        assert_eq!(reopened.info(), info, "length {length}");
+        for index in 0..length + 4 * PAGE {
+            let is_stored = index < length + 4 && index != length - 10;
+            assert_eq!(
+                reopened.has(index),
+                is_stored,
+                "length {length}, block {index}"
+            );
+        }
+    }
+    Ok(())
+}
