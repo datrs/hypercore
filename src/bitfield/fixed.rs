@@ -1,4 +1,4 @@
-pub(crate) const FIXED_BITFIELD_LENGTH: usize = 1024;
+const FIXED_BITFIELD_LENGTH: usize = 1024;
 pub(crate) const FIXED_BITFIELD_BYTES_LENGTH: usize = FIXED_BITFIELD_LENGTH * 4;
 pub(crate) const FIXED_BITFIELD_BITS_LENGTH: usize = FIXED_BITFIELD_BYTES_LENGTH * 8;
 // u32 has 4 bytes and a byte has 8 bits
@@ -26,24 +26,14 @@ impl FixedBitfield {
         }
     }
 
-    pub(crate) fn from_data(data_index: usize, data: &[u8]) -> Self {
-        let mut bitfield = [0; FIXED_BITFIELD_LENGTH];
-        if data.len() >= data_index + 4 {
-            let mut i = data_index;
-            let limit = std::cmp::min(data_index + FIXED_BITFIELD_BYTES_LENGTH, data.len()) - 4;
-            while i <= limit {
-                let value: u32 = (data[i] as u32)
-                    | ((data[i + 1] as u32) << 8)
-                    | ((data[i + 2] as u32) << 16)
-                    | ((data[i + 3] as u32) << 24);
-                bitfield[i / 4] = value;
-                i += 4;
-            }
+    /// The page stored as `bytes`. The last page of a file can be cut short, and what it lacks is
+    /// unset.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        let mut page = Self::new();
+        for (element, element_bytes) in page.bitfield.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *element = u32::from_le_bytes(*element_bytes);
         }
-        Self {
-            dirty: false,
-            bitfield,
-        }
+        page
     }
 
     pub(crate) fn to_bytes(&self) -> Box<[u8]> {
