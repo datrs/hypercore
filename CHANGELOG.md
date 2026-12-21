@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+* `Hypercore::copy_prologue` failed on a core without a signer when the source was longer than the
+  prologue, as it copied proof nodes for the source's later blocks too.
 * A replicator that fell more than 32 core events behind, as when not polled during that many
   appends, never told its peer about some of the blocks, so the peer never asked for them and its
   downloads could wait forever. It now announces everything it has again.
