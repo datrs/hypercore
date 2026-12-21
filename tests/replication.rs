@@ -1604,6 +1604,26 @@ async fn a_core_without_a_signer_holds_the_prologue_it_copies() {
     assert_eq!(core.info().length, 3);
 }
 
+/// The source may go on after the prologue, as when it has grown since. The copy stops where the
+/// prologue does.
+#[tokio::test]
+async fn a_prologue_is_copied_from_a_longer_source() {
+    let blocks: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", b"f"];
+    for prologue_length in 1..blocks.len() {
+        let prologue_blocks = &blocks[..prologue_length];
+        let (prologue_source, _) = make_writer_reader(prologue_blocks).await;
+        let manifest = manifest_without_a_signer(prologue_of(&prologue_source));
+        let core = make_core_from_manifest(Storage::new_memory().await.unwrap(), &manifest).await;
+
+        let (longer_source, _) = make_writer_reader(&blocks).await;
+        core.copy_prologue(&longer_source)
+            .await
+            .unwrap_or_else(|error| panic!("a prologue of {prologue_length} blocks: {error}"));
+        assert_eq!(blocks_of(&core).await, prologue_blocks);
+        assert_eq!(core.tree_hash(), prologue_source.tree_hash());
+    }
+}
+
 #[tokio::test]
 async fn a_prologue_is_copied_only_from_the_blocks_it_names() {
     let (source, _) = make_writer_reader(&[b"a", b"b", b"c"]).await;

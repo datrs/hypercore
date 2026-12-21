@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+* `Hypercore::copy_prologue` failed on a core without a signer when the source was longer than the
+  prologue, as it copied proof nodes for the source's later blocks too.
 * Opening a core with more than 32,768 blocks panicked. Its data was not harmed, and it opens now.
 * After opening a core with more than 8,192 blocks, `Hypercore::has` could return `true` for blocks it
   does not have, from block 40,960 on, so they were not downloaded.
