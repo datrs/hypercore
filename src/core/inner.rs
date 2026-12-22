@@ -570,7 +570,7 @@ impl HypercoreInner {
         let mut runs = Vec::new();
         let mut from = 0;
         while from < length {
-            let Some(run_start) = inner.bitfield.index_of(true, from) else {
+            let Some(run_start) = inner.bitfield.first_set_at_or_after(from) else {
                 break;
             };
             if run_start >= length {
@@ -578,8 +578,7 @@ impl HypercoreInner {
             }
             let run_end = inner
                 .bitfield
-                .index_of(false, run_start)
-                .expect("a bitfield always has unset bits past its last page")
+                .first_unset_at_or_after(run_start)
                 .min(length);
             runs.push((run_start, run_end - run_start));
             from = run_end;
@@ -593,8 +592,7 @@ impl HypercoreInner {
             .lock()
             .unwrap()
             .bitfield
-            .index_of(false, index)
-            .expect("a bitfield always has unset bits past its last page")
+            .first_unset_at_or_after(index)
     }
 
     /// Claim `index` for a request to `peer`. Returns `false` if another live peer already
@@ -1635,10 +1633,7 @@ pub(crate) fn update_contiguous_length(
     if bitfield_update.drop {
         c = c.min(bitfield_update.start);
     } else if c <= end && c >= bitfield_update.start {
-        c = end;
-        while bitfield.get(c) {
-            c += 1;
-        }
+        c = bitfield.first_unset_at_or_after(end);
     }
 
     if c != header.hints.contiguous_length {
