@@ -321,12 +321,12 @@ impl Hypercore {
         }
 
         // Find the biggest hole that can be punched into the data
-        let start = if let Some(index) = ininner!(self).bitfield.last_index_of(true, start) {
+        let start = if let Some(index) = ininner!(self).bitfield.last_set_at_or_before(start) {
             index + 1
         } else {
             0
         };
-        let end = if let Some(index) = ininner!(self).bitfield.index_of(true, end) {
+        let end = if let Some(index) = ininner!(self).bitfield.first_set_at_or_after(end) {
             index
         } else {
             ininner!(self).tree.length
