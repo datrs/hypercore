@@ -59,6 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+* A peer could crash a debug build, or send a release build's verification off with a wrong tree
+  index, by sending an upgrade proof whose start and length overflow when added or doubled. This was
+  checked before its signature, so any peer could. Such upgrades are now refused: a core can have at
+  most 2^53 blocks, as in JS.
 * `Hypercore::copy_prologue` failed on a core without a signer when the source was longer than the
   prologue, as it copied proof nodes for the source's later blocks too.
 * Opening a core with more than 32,768 blocks panicked. Its data was not harmed, and it opens now.

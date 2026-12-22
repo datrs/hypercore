@@ -47,6 +47,11 @@ pub(crate) struct MerkleTree {
 
 const NODE_SIZE: u64 = 40;
 
+/// The most blocks a core can have. JS hypercore counts them with doubles, which are exact up to
+/// 2^53, so no core from JS is longer. A length a peer sends is checked against it before any
+/// arithmetic, as flat-tree indices are twice a length and its iterator sums them unchecked.
+const MAX_CORE_LENGTH: u64 = 1 << 53;
+
 /// The nodes of one [`MerkleTree::flush`], readable until `written` is set.
 #[derive(Debug)]
 struct FlushInFlight {
@@ -1423,6 +1428,17 @@ fn verify_upgrade(
     verifier: Option<&Verifier>,
     changeset: &mut MerkleTreeChangeset,
 ) -> Result<bool, HypercoreError> {
+    let end = upgrade
+        .start
+        .checked_add(upgrade.length)
+        .filter(|end| *end <= MAX_CORE_LENGTH)
+        .ok_or_else(|| HypercoreError::InvalidOperation {
+            context: format!(
+                "An upgrade of {} blocks from block {} goes past {MAX_CORE_LENGTH}, the most a \
+                 core can have",
+                upgrade.length, upgrade.start
+            ),
+        })?;
     let prologue = verifier.and_then(Verifier::prologue);
     // The prologue's hash says nothing about part of its tree, so a peer must send all of it.
     if let Some(prologue) = prologue
@@ -1432,9 +1448,7 @@ fn verify_upgrade(
         return Err(HypercoreError::InvalidOperation {
             context: format!(
                 "An upgrade of blocks {}..{} does not cover the prologue of {}",
-                upgrade.start,
-                upgrade.start + upgrade.length,
-                prologue.length
+                upgrade.start, end, prologue.length
             ),
         });
     }
@@ -1445,7 +1459,7 @@ fn verify_upgrade(
     };
     let mut grow: bool = !changeset.roots.is_empty();
     let mut i: usize = 0;
-    let to: u64 = 2 * (upgrade.start + upgrade.length);
+    let to: u64 = 2 * end;
     let mut iter = flat_tree::Iterator::new(0);
     while iter.full_root(to) {
         if i < changeset.roots.len() && changeset.roots[i].index == iter.index() {
@@ -1665,6 +1679,51 @@ impl NodeQueue {
 mod tests {
     use super::*;
     use crate::crypto::{Manifest, generate_signing_key};
+
+    /// An upgrade from a peer, with no nodes or signature, of `length` blocks from `start`.
+    fn upgrade_of(start: u64, length: u64) -> DataUpgrade {
+        DataUpgrade {
+            start,
+            length,
+            nodes: vec![],
+            additional_nodes: vec![],
+            signature: vec![],
+        }
+    }
+
+    /// A peer's upgrade past the most a core can have is refused before its start and length are
+    /// added, doubled or given to flat-tree, each of which used to overflow: a panic in debug
+    /// builds, and a wrong tree index in release builds, all before the signature is checked.
+    #[test]
+    fn an_upgrade_past_the_most_a_core_can_have_is_refused_without_overflowing() {
+        let tree = tree_with_committed_blocks(0);
+        let over_the_ceiling = [
+            (0, u64::MAX),            // the sum overflows
+            (u64::MAX, 1),            // the sum overflows
+            (0, 1 << 63),             // the sum fits, doubling it overflows
+            (0, (1 << 63) - 1),       // doubling fits, flat-tree's iterator overflows
+            (1, MAX_CORE_LENGTH),     // one past the ceiling
+            (0, MAX_CORE_LENGTH + 1), // one past the ceiling
+        ];
+        for (start, length) in over_the_ceiling {
+            let upgrade = upgrade_of(start, length);
+            let mut changeset = tree.changeset();
+            let result = verify_upgrade(0, &upgrade, None, None, &mut changeset);
+            let Err(HypercoreError::InvalidOperation { context }) = result else {
+                panic!("{start} + {length}: expected the ceiling's error, got {result:?}");
+            };
+            assert!(context.contains("the most a core can have"), "{context}");
+        }
+
+        // Up to the ceiling, it is refused for what it lacks, not for its length.
+        let upgrade = upgrade_of(0, MAX_CORE_LENGTH);
+        let result = verify_upgrade(0, &upgrade, None, None, &mut tree.changeset());
+        let error = result.expect_err("an upgrade with no nodes is not valid");
+        assert!(
+            !error.to_string().contains("the most a core can have"),
+            "{error}"
+        );
+    }
 
     /// A tree of `block_count` one-byte blocks, all committed but none flushed.
     fn tree_with_committed_blocks(block_count: u8) -> MerkleTree {
