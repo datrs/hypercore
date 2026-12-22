@@ -35,17 +35,8 @@ jobs:
     - name: Run tests
       run: |
         cargo check --all-targets
-        cargo check --all-targets --all-features
-        cargo check --all-targets --no-default-features
-        cargo check --all-targets --no-default-features --features sparse
-        cargo check --all-targets --no-default-features --features sparse,cache
         cargo test
-        cargo test --all-features
-        cargo test --no-default-features
-        cargo test --no-default-features --features js_interop_tests
-        cargo test --no-default-features --features js_interop_tests,sparse
-        cargo test --no-default-features --features js_interop_tests,sparse,cache
-        cargo test --benches --no-default-features
+        cargo test --benches
   test-windows:
     runs-on: windows-latest
 
@@ -57,16 +48,8 @@ jobs:
       - name: Run tests
         run: |
           cargo check --all-targets
-          cargo check --all-targets --all-features
-          cargo check --all-targets --no-default-features
-          cargo check --all-targets --no-default-features --features sparse
-          cargo check --all-targets --no-default-features --features sparse,cache
           cargo test
-          cargo test --all-features
-          cargo test --no-default-features
-          cargo test --no-default-features --features sparse
-          cargo test --no-default-features --features sparse,cache
-          cargo test --benches --no-default-features
+          cargo test --benches
 
   test-macos:
     runs-on: macos-latest
@@ -79,17 +62,8 @@ jobs:
       - name: Run tests
         run: |
           cargo check --all-targets
-          cargo check --all-targets --all-features
-          cargo check --all-targets --no-default-features
-          cargo check --all-targets --no-default-features --features sparse
-          cargo check --all-targets --no-default-features --features sparse,cache
           cargo test
-          cargo test --all-features
-          cargo test --no-default-features
-          cargo test --no-default-features --features js_interop_tests
-          cargo test --no-default-features --features js_interop_tests,sparse
-          cargo test --no-default-features --features js_interop_tests,sparse,cache
-          cargo test --benches --no-default-features
+          cargo test --benches
 
   build-extra:
     runs-on: ubuntu-latest
@@ -101,17 +75,15 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Build WASM
         run: |
-          cargo build --target=wasm32-unknown-unknown --no-default-features
+          cargo build --target=wasm32-unknown-unknown
       - name: Build release
         run: |
-          cargo build --release --no-default-features
-          cargo build --release --no-default-features --features sparse
-          cargo build --release --no-default-features --features sparse,cache
+          cargo build --release
       - name: Run examples
         run: |
-          cargo run --no-default-features --example disk
-          cargo run --no-default-features --example memory
-          cargo run --no-default-features --example replication
+          cargo run --example disk
+          cargo run --example memory
+          cargo run --example replication
 
   lint:
     runs-on: ubuntu-latest

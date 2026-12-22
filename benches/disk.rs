@@ -15,21 +15,6 @@ fn bench_create_disk(c: &mut Criterion) {
     });
 }
 
-#[cfg(feature = "cache")]
-async fn create_hypercore(name: &str) -> Result<Hypercore, HypercoreError> {
-    let dir = TempfileBuilder::new()
-        .prefix(name)
-        .tempdir()
-        .unwrap()
-        .keep();
-    let storage = Storage::new_disk(&dir, true).await?;
-    HypercoreBuilder::new(storage)
-        .node_cache_options(hypercore::CacheOptionsBuilder::new())
-        .build()
-        .await
-}
-
-#[cfg(not(feature = "cache"))]
 async fn create_hypercore(name: &str) -> Result<Hypercore, HypercoreError> {
     let dir = TempfileBuilder::new()
         .prefix(name)

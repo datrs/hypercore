@@ -1,8 +1,5 @@
 use compact_encoding::EncodingError;
-use random_access_storage::RandomAccessError;
 use thiserror::Error;
-
-use crate::Store;
 
 /// Common error type for the hypercore interface
 #[derive(Error, Debug)]
@@ -29,20 +26,17 @@ pub enum HypercoreError {
         context: String,
     },
     /// Empty storage
-    #[error("Empty storage: {store}.")]
-    EmptyStorage {
-        /// Store that was found empty
-        store: Store,
-    },
+    #[error("No hypercore is stored here")]
+    EmptyStorage,
     /// Corrupt storage
-    #[error("Corrupt storage: {store}.{}",
-          .context.as_ref().map_or_else(String::new, |ctx| format!(" Context: {ctx}.")))]
+    #[error("Corrupt storage. {context}")]
     CorruptStorage {
-        /// Store that was corrupt
-        store: Store,
         /// Context for the error
-        context: Option<String>,
+        context: String,
     },
+    /// Reading or writing storage failed
+    #[error("Storage failed. {0}")]
+    Storage(#[from] hypercore_storage::Error),
     /// Invalid operation
     #[error("Invalid operation. {context}")]
     InvalidOperation {
@@ -84,35 +78,5 @@ impl From<EncodingError> for HypercoreError {
         Self::InvalidOperation {
             context: format!("Encoding failed: {err}"),
         }
-    }
-}
-
-impl From<RandomAccessError> for HypercoreError {
-    fn from(value: RandomAccessError) -> Self {
-        map_random_access_err(value)
-    }
-}
-
-pub(crate) fn map_random_access_err(err: RandomAccessError) -> HypercoreError {
-    match err {
-        RandomAccessError::IO {
-            return_code,
-            context,
-            source,
-        } => HypercoreError::IO {
-            context: Some(format!(
-                "RandomAccess IO error. Context: {context:?}, return_code: {return_code:?}",
-            )),
-            source,
-        },
-        RandomAccessError::OutOfBounds {
-            offset,
-            end,
-            length,
-        } => HypercoreError::InvalidOperation {
-            context: format!(
-                "RandomAccess out of bounds. Offset: {offset}, end: {end:?}, length: {length}",
-            ),
-        },
     }
 }

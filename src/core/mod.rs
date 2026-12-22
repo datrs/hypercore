@@ -1,37 +1,32 @@
 //! Hypercore's main abstraction. Exposes an append-only, secure log structure.
 pub(crate) mod inner;
 
-use futures::future::Either;
 use tracing::instrument;
 
-#[cfg(feature = "cache")]
-use crate::common::cache::CacheOptions;
 use crate::{
-    common::{BitfieldUpdate, HypercoreError},
-    core::inner::HypercoreInnerInner,
-    crypto::PartialKeypair,
+    common::HypercoreError,
+    crypto::{Manifest, PartialKeypair},
     storage::Storage,
 };
 use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
-pub(crate) use inner::HypercoreInner;
-use inner::update_contiguous_length;
+pub(crate) use inner::{BackgroundFuture, HypercoreInner};
 
 #[derive(Debug)]
 pub(crate) struct HypercoreOptions {
+    pub(crate) key: Option<[u8; 32]>,
     pub(crate) key_pair: Option<PartialKeypair>,
+    pub(crate) manifest: Option<Manifest>,
     pub(crate) open: bool,
-    #[cfg(feature = "cache")]
-    pub(crate) node_cache_options: Option<CacheOptions>,
 }
 
 impl HypercoreOptions {
     pub(crate) fn new() -> Self {
         Self {
+            key: None,
             key_pair: None,
+            manifest: None,
             open: false,
-            #[cfg(feature = "cache")]
-            node_cache_options: None,
         }
     }
 }
@@ -43,9 +38,18 @@ macro_rules! ininner {
 }
 
 /// Hypercore is an append-only log structure.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Hypercore {
     pub(crate) inner: HypercoreInner,
+    /// The replicator attached with [`Hypercore::attach_replicator`]. Not part of `inner`, which
+    /// the replicator holds: the two would keep each other, and so the storage, open forever.
+    pub(crate) background: BackgroundFuture,
+}
+
+impl std::fmt::Debug for Hypercore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hypercore").finish_non_exhaustive()
+    }
 }
 
 /// Response from append, matches that of the Javascript result
@@ -122,12 +126,13 @@ pub struct Info {
 
 impl Hypercore {
     /// Creates/opens new hypercore using given storage and options
-    pub(crate) async fn new(
-        storage: Storage,
+    pub(crate) fn new(
+        storage: &Storage,
         options: HypercoreOptions,
     ) -> Result<Hypercore, HypercoreError> {
         Ok(Hypercore {
-            inner: HypercoreInner::new(storage, options).await?,
+            inner: HypercoreInner::new(storage, options)?,
+            background: BackgroundFuture::default(),
         })
     }
 
@@ -136,100 +141,37 @@ impl Hypercore {
         self.inner.info()
     }
 
-    /// Appends a data slice to the hypercore.
+    /// Appends a data slice to the hypercore. Once this returns, it survives a power loss.
     #[instrument(err, skip_all, fields(data_len = data.len()))]
     pub async fn append(&self, data: &[u8]) -> Result<AppendOutcome, HypercoreError> {
         self.append_batch(&[data]).await
     }
 
-    /// Appends a given batch of data slices to the hypercore.
+    /// Appends a given batch of data slices to the hypercore: all of them, or none if it fails.
+    /// Once this returns, they survive a power loss.
     #[instrument(err, skip_all, fields(batch_len = batch.as_ref().len()))]
     pub async fn append_batch<A: AsRef<[u8]>, B: AsRef<[A]>>(
         &self,
         batch: B,
     ) -> Result<AppendOutcome, HypercoreError> {
-        // Another change made before this one is committed would write to the same places.
-        let apply_lock = ininner!(self).apply_lock.clone();
-        let _applying = apply_lock.lock().await;
-
-        let secret_key = match self.inner.key_pair().secret {
-            Some(key) => key,
-            None => return Err(HypercoreError::NotWritable),
-        };
-
-        if batch.as_ref().is_empty() {
-            return Ok(self.inner.append_outcome());
-        }
-
-        // Create a changeset for the tree
-        let mut changeset = ininner!(self).tree.changeset();
-        let mut batch_length: usize = 0;
-        for data in batch.as_ref().iter() {
-            batch_length += changeset.append(data.as_ref());
-        }
-        changeset.hash_and_sign(&secret_key);
-
-        // Write the received data to the block store
-        let byte_length = ininner!(self).tree.byte_length;
-        let info =
-            ininner!(self)
-                .block_store
-                .append_batch(batch.as_ref(), batch_length, byte_length);
-        { ininner!(self).storage.flush_info(info) }.await?;
-
-        // Append the changeset to the Oplog
-        let bitfield_update = BitfieldUpdate {
-            drop: false,
-            start: changeset.ancestors,
-            length: changeset.batch_length,
-        };
-        let outcome = {
-            let HypercoreInnerInner { oplog, header, .. } = &mut *ininner!(self);
-            oplog.append_changeset(&changeset, Some(bitfield_update.clone()), false, header)?
-        };
-        {
-            ininner!(self)
-                .storage
-                .flush_infos(Vec::from(outcome.infos_to_flush))
-        }
-        .await?;
-        ininner!(self).header = outcome.header;
-
-        // Write to bitfield
-        ininner!(self).bitfield.update(&bitfield_update);
-
-        // Contiguous length is known only now
-        {
-            let HypercoreInnerInner {
-                bitfield, header, ..
-            } = &mut *ininner!(self);
-            update_contiguous_length(header, bitfield, &bitfield_update);
-        }
-
-        // Commit changeset to in-memory tree
-        ininner!(self).tree.commit(changeset)?;
-
-        // Now ready to flush
-        if self.inner.should_flush_bitfield_and_tree_and_oplog() {
-            self.inner.flush_bitfield_and_tree_and_oplog(false).await?;
-        }
-
-        use tracing::trace;
-
-        trace!(bitfield_update = ?bitfield_update, "Hppercore.append_batch emit DataUpgrade & Have");
-        let _ = ininner!(self)
-            .events
-            .send(crate::replication::events::DataUpgrade {});
-        let _ = ininner!(self)
-            .events
-            .send(crate::replication::events::Have::from(&bitfield_update));
-
-        Ok(self.inner.append_outcome())
+        ininner!(self).append_batch(batch.as_ref())
     }
 
     /// Subscribe to core events relevant to replication
     pub fn event_subscribe(&self) -> async_broadcast::Receiver<crate::replication::events::Event> {
         self.inner.event_subscribe()
+    }
+
+    /// The hash of the core's merkle tree at its current length, which a [`Prologue`] names to
+    /// fix a core's first blocks. JS `core.treeHash()`.
+    ///
+    /// [`Prologue`]: crate::Prologue
+    pub fn tree_hash(&self) -> [u8; 32] {
+        let tree_hash = hypercore_schema::Hash::tree(&ininner!(self).tree.roots);
+        tree_hash
+            .as_bytes()
+            .try_into()
+            .expect("a BLAKE2b-256 hash is 32 bytes")
     }
 
     /// Check if core has the block at the given `index` locally
@@ -264,81 +206,39 @@ impl Hypercore {
         index: u64,
         options: GetOptions,
     ) -> Result<Option<Vec<u8>>, HypercoreError> {
-        Ok(self
-            .inner
-            .get(index, options)
-            .await?
-            .map(|block| block.into_vec()))
+        self.inner
+            .get(index, options, self.background.clone())
+            .await
     }
 
     /// Clear data for entries between start and end (exclusive) indexes.
-    ///
-    /// Waits for changes already being made, including a block that a replicator is storing. So if
-    /// this core is replicating, keep polling its replicator while awaiting this.
     #[instrument(err, skip(self))]
     pub async fn clear(&mut self, start: u64, end: u64) -> Result<(), HypercoreError> {
-        if start >= end {
-            // NB: This is what javascript does, so we mimic that here
-            return Ok(());
-        }
-        // A block being stored at the same time is not in the bitfield yet, so the hole punched
-        // below could include it.
-        let apply_lock = ininner!(self).apply_lock.clone();
-        let _applying = apply_lock.lock().await;
-
-        // Write to oplog
-        let infos_to_flush = ininner!(self).oplog.clear(start, end)?;
-        {
-            ininner!(self)
-                .storage
-                .flush_infos(Vec::from(infos_to_flush))
-        }
-        .await?;
-
-        // Set bitfield
-        ininner!(self).bitfield.set_range(start, end - start, false);
-
-        // Set contiguous length
-        if start < ininner!(self).header.hints.contiguous_length {
-            ininner!(self).header.hints.contiguous_length = start;
-        }
-
-        // Find the biggest hole that can be punched into the data
-        let start = if let Some(index) = ininner!(self).bitfield.last_index_of(true, start) {
-            index + 1
-        } else {
-            0
-        };
-        let end = if let Some(index) = ininner!(self).bitfield.index_of(true, end) {
-            index
-        } else {
-            ininner!(self).tree.length
-        };
-
-        if start >= end {
-            return Ok(());
-        }
-
-        // The end is found from the block after the hole, as a replica may not have the tree nodes
-        // of the blocks in it.
-        let clear_offset = self.inner.byte_offset(start).await?;
-        let clear_length = self.inner.byte_offset(end).await? - clear_offset;
-
-        // Clear blocks
-        let info_to_flush = ininner!(self).block_store.clear(clear_offset, clear_length);
-        { ininner!(self).storage.flush_info(info_to_flush) }.await?;
-
-        // Now ready to flush
-        if self.inner.should_flush_bitfield_and_tree_and_oplog() {
-            self.inner.flush_bitfield_and_tree_and_oplog(false).await?;
-        }
-
-        Ok(())
+        ininner!(self).clear(start, end)
     }
 
-    /// Access the key pair.
-    pub fn key_pair(&self) -> PartialKeypair {
+    /// The key pair that signs this core. Its public key is the core's [`key`](Self::key) only for
+    /// a compat core; otherwise the key is the hash of the core's manifest. `None` for a replica
+    /// made from just its key.
+    pub fn key_pair(&self) -> Option<PartialKeypair> {
         self.inner.key_pair()
+    }
+
+    /// Who may sign this core. `None` for a replica made from just its key, until a peer has
+    /// supplied it. JS `core.manifest`.
+    pub fn manifest(&self) -> Option<Manifest> {
+        self.inner.manifest()
+    }
+
+    /// The core's key, which identifies it. JS `core.key`.
+    pub fn key(&self) -> [u8; 32] {
+        self.inner.key()
+    }
+
+    /// The hash of [`key`](Self::key) that peers find each other by, so the key itself is never
+    /// sent. JS `core.discoveryKey`.
+    pub fn discovery_key(&self) -> [u8; 32] {
+        hypercore_protocol::discovery_key(&self.key())
     }
 
     /// Create a proof for given request
@@ -350,133 +250,85 @@ impl Hypercore {
         seek: Option<RequestSeek>,
         upgrade: Option<RequestUpgrade>,
     ) -> Result<Option<Proof>, HypercoreError> {
-        self.inner.create_proof(block, hash, seek, upgrade).await
+        self.inner.create_proof(
+            block.as_ref(),
+            hash.as_ref(),
+            seek.as_ref(),
+            upgrade.as_ref(),
+        )
     }
 
     /// Verify and apply proof received from peer, returns true if changed, false if not
     /// possible to apply.
     #[instrument(skip_all)]
     pub async fn verify_and_apply_proof(&self, proof: Proof) -> Result<bool, HypercoreError> {
-        self.inner.verify_and_apply_proof(proof).await
+        self.inner.verify_and_apply_proof(&proof)
     }
 
-    #[allow(dead_code)]
-    async fn verify_and_apply_proof_old(&self, proof: &Proof) -> Result<bool, HypercoreError> {
-        if proof.fork != ininner!(self).tree.fork {
-            return Ok(false);
+    /// Give a core whose manifest has a prologue the blocks it covers, from `source`, whose first
+    /// blocks must hash to the prologue. Only this way, or from peers, can a core without a signer
+    /// get its blocks. JS `core.copyPrologue`.
+    ///
+    /// # Errors
+    ///
+    /// [`HypercoreError::BadArgument`] if this core has no prologue or `source` is shorter than it,
+    /// and [`HypercoreError::InvalidChecksum`] if `source`'s blocks do not hash to it.
+    #[instrument(err, skip_all)]
+    pub async fn copy_prologue(&self, source: &Hypercore) -> Result<(), HypercoreError> {
+        let prologue = (ininner!(self).verifier.as_ref())
+            .and_then(|verifier| verifier.prologue().cloned())
+            .ok_or_else(|| HypercoreError::BadArgument {
+                context: "Only a core with a prologue can copy one".to_string(),
+            })?;
+        if source.info().length < prologue.length {
+            return Err(HypercoreError::BadArgument {
+                context: format!(
+                    "The source has {} blocks, fewer than the prologue's {}",
+                    source.info().length,
+                    prologue.length
+                ),
+            });
         }
-        let changeset = self.inner.verify_proof(proof.clone()).await?;
-        if !ininner!(self).tree.commitable(&changeset) {
-            return Ok(false);
-        }
-
-        // In javascript there's _verifyExclusive and _verifyShared based on changeset.upgraded, but
-        // here we do only one. _verifyShared groups together many subsequent changesets into a single
-        // oplog push, and then flushes in the end only for the whole group.
-        let bitfield_update: Option<BitfieldUpdate> = if let Some(block) = &proof.block.as_ref() {
-            let byte_offset = match {
-                ininner!(self)
-                    .tree
-                    .byte_offset_in_changeset(block.index, &changeset, None)?
-            } {
-                Either::Right(value) => value,
-                Either::Left(instructions) => {
-                    let infos = {
-                        ininner!(self)
-                            .storage
-                            .read_infos_to_vec(Vec::from(instructions))
-                    }
-                    .await?;
-                    match ininner!(self).tree.byte_offset_in_changeset(
-                        block.index,
-                        &changeset,
-                        Some(&infos),
-                    )? {
-                        Either::Right(value) => value,
-                        Either::Left(_) => {
-                            return Err(HypercoreError::InvalidOperation {
-                                context: format!(
-                                    "Could not read offset for index {} from tree",
-                                    block.index
-                                ),
-                            });
-                        }
-                    }
-                }
+        for index in 0..prologue.length {
+            if self.has(index) {
+                continue;
+            }
+            let upgrade = (self.info().length < prologue.length).then_some(RequestUpgrade {
+                start: 0,
+                length: prologue.length,
+            });
+            let block = RequestBlock {
+                index,
+                nodes: self.missing_nodes(index).await?,
             };
-
-            // Write the value to the block store
-            let info_to_flush = ininner!(self).block_store.put(&block.value, byte_offset);
-            { ininner!(self).storage.flush_info(info_to_flush) }.await?;
-
-            // Return a bitfield update for the given value
-            Some(BitfieldUpdate {
-                drop: false,
-                start: block.index,
-                length: 1,
-            })
-        } else {
-            // Only from DataBlock can there be changes to the bitfield
-            None
-        };
-
-        // Append the changeset to the Oplog
-        let outcome = {
-            let HypercoreInnerInner { oplog, header, .. } = &mut *ininner!(self);
-            oplog.append_changeset(&changeset, bitfield_update.clone(), false, header)?
-        };
-        {
-            ininner!(self)
-                .storage
-                .flush_infos(Vec::from(outcome.infos_to_flush))
-        }
-        .await?;
-        ininner!(self).header = outcome.header;
-
-        if let Some(bitfield_update) = &bitfield_update {
-            // Write to bitfield
-            ininner!(self).bitfield.update(bitfield_update);
-
-            // Contiguous length is known only now
-            {
-                let HypercoreInnerInner {
-                    bitfield, header, ..
-                } = &mut *ininner!(self);
-                update_contiguous_length(header, bitfield, bitfield_update);
+            let mut proof = (source
+                .create_proof(Some(block), None, None, upgrade)
+                .await?)
+                .ok_or_else(|| HypercoreError::InvalidOperation {
+                    context: format!("The source has no proof of block {index}"),
+                })?;
+            // As in JS, the copy has its own history, which its prologue proves without a
+            // signature.
+            proof.fork = 0;
+            if let Some(upgrade) = proof.upgrade.as_mut() {
+                upgrade.signature.clear();
+                // These lead to the source's blocks after the prologue, which it does not prove.
+                upgrade.additional_nodes.clear();
+            }
+            if !self.verify_and_apply_proof(proof).await? {
+                return Err(HypercoreError::InvalidOperation {
+                    context: format!("Could not copy block {index} of the prologue"),
+                });
             }
         }
-
-        // Commit changeset to in-memory tree
-        ininner!(self).tree.commit(changeset)?;
-
-        // Now ready to flush
-        if self.inner.should_flush_bitfield_and_tree_and_oplog() {
-            self.inner.flush_bitfield_and_tree_and_oplog(false).await?;
-        }
-
-        if proof.upgrade.is_some() {
-            // Notify replicator if we receieved an upgrade
-            let _ = ininner!(self)
-                .events
-                .send(crate::replication::events::DataUpgrade {});
-        }
-
-        // Notify replicator if we receieved a bitfield update
-        if let Some(ref bitfield) = bitfield_update {
-            let _ = ininner!(self)
-                .events
-                .send(crate::replication::events::Have::from(bitfield));
-        }
-        Ok(true)
+        Ok(())
     }
 
     /// Used to fill the nodes field of a `RequestBlock` during
     /// synchronization.
     #[instrument(err, skip(self))]
     pub async fn missing_nodes(&self, index: u64) -> Result<u64, HypercoreError> {
-        self.inner
-            .missing_nodes_from_merkle_tree_index(index * 2)
-            .await
+        self.inner.missing_nodes_from_merkle_tree_index(index * 2)
     }
 
     /// Get missing nodes using a merkle tree index. Advanced variant of missing_nodes
@@ -488,28 +340,24 @@ impl Hypercore {
     ) -> Result<u64, HypercoreError> {
         self.inner
             .missing_nodes_from_merkle_tree_index(merkle_tree_index)
-            .await
     }
 
     /// Makes the hypercore read-only by deleting the secret key. Returns true if the
     /// hypercore was changed, false if the hypercore was already read-only. This is useful
     /// in scenarios where a hypercore should be made immutable after initial values have
     /// been stored.
+    ///
+    /// Rewrites the whole database, so that the key is gone from its files too.
     #[instrument(err, skip_all)]
     pub async fn make_read_only(&mut self) -> Result<bool, HypercoreError> {
-        // An append under way would put the secret key back with its header.
-        let apply_lock = ininner!(self).apply_lock.clone();
-        let _applying = apply_lock.lock().await;
-
-        if ininner!(self).key_pair.secret.is_some() {
-            ininner!(self).key_pair.secret = None;
-            ininner!(self).header.key_pair.secret = None;
-            // Need to flush clearing traces to make sure both oplog slots are cleared
-            { ininner!(self).flush_bitfield_and_tree_and_oplog(true) }.await?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let Some(stored_core) = ininner!(self).remove_secret_key()? else {
+            return Ok(false);
+        };
+        // The database only appends, so the key is still in its files until they are rewritten.
+        let store = stored_core.store();
+        store.flush()?;
+        store.compact(false)?;
+        Ok(true)
     }
 }
 
@@ -840,7 +688,7 @@ pub(crate) mod tests {
         let clone = create_hypercore_with_data_and_key_pair(
             0,
             PartialKeypair {
-                public: { ininner!(main).key_pair.public },
+                public: main.key_pair().unwrap().public,
                 secret: None,
             },
         )
@@ -896,13 +744,12 @@ pub(crate) mod tests {
         let writer = create_hypercore_with_data(LENGTH).await?;
         let reader_dir = tempfile::tempdir().unwrap();
         let reader_key_pair = PartialKeypair {
-            public: writer.key_pair().public,
+            public: writer.key_pair().unwrap().public,
             secret: None,
         };
         let open_reader = async |open_existing: bool| {
-            let builder = crate::HypercoreBuilder::new(
-                Storage::new_disk(&reader_dir.path().to_path_buf(), false).await?,
-            );
+            let builder =
+                crate::HypercoreBuilder::new(Storage::new_disk(reader_dir.path(), false).await?);
             if open_existing {
                 builder.open(true).build().await
             } else {
@@ -942,6 +789,32 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Asked for before another peer's upgrade took us further. It can't be applied, which must not
+    /// end replication with the peer that sent it.
+    #[tokio::test]
+    async fn an_upgrade_to_less_than_our_length_is_not_an_error() -> Result<(), HypercoreError> {
+        let writer = create_hypercore_with_data(10).await?;
+        let reader = create_hypercore_with_data_and_key_pair(
+            0,
+            PartialKeypair {
+                public: writer.key_pair().unwrap().public,
+                secret: None,
+            },
+        )
+        .await?;
+        let upgrade_to = |length| {
+            let upgrade = RequestUpgrade { start: 0, length };
+            writer.create_proof(None, None, None, Some(upgrade))
+        };
+        let stale_upgrade = upgrade_to(10).await?.unwrap();
+        writer.append_batch(&[b"a", b"b"]).await?;
+        let upgrade = upgrade_to(12).await?.unwrap();
+        assert!(reader.verify_and_apply_proof(upgrade).await?);
+        assert!(!reader.verify_and_apply_proof(stale_upgrade).await?);
+        assert_eq!(reader.info().length, 12);
+        Ok(())
+    }
+
     pub(crate) async fn create_hypercore_with_data(
         length: u64,
     ) -> Result<Hypercore, HypercoreError> {
@@ -962,15 +835,14 @@ pub(crate) mod tests {
     ) -> Result<Hypercore, HypercoreError> {
         let storage = Storage::new_memory().await?;
         let hypercore = Hypercore::new(
-            storage,
+            &storage,
             HypercoreOptions {
+                key: None,
                 key_pair: Some(key_pair),
+                manifest: None,
                 open: false,
-                #[cfg(feature = "cache")]
-                node_cache_options: None,
             },
-        )
-        .await?;
+        )?;
         for i in 0..length {
             hypercore.append(format!("#{}", i).as_bytes()).await?;
         }

@@ -21,7 +21,6 @@ categories = [
 edition = "2024"
 
 [dependencies]
-blake2 = "0.11"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 getrandom = { version = "0.4", features = ["wasm_js"] }
 thiserror = "2"
@@ -33,17 +32,16 @@ pretty-hash = "0.4"
 rand = "0.10"
 sha2 = "0.11"
 futures = "0.3"
-crc32fast = "1"
 intmap = "3"
-moka = { version = "0.12", optional = true, features = ["sync"] }
+bytes = "1"
 async-broadcast = "0.7.2"
 range-set-blaze = "0.8.0"
 
 [dependencies.hypercore_schema]
-version = "0.3.0"
+version = "0.4.0"
 
 [dependencies.hypercore-protocol]
-version = "0.9.0"
+version = "0.10.0"
 
 [dependencies.hypercore_handshake]
 version = "0.8.0"
@@ -53,41 +51,30 @@ version = "1"
 default-features = false
 features = ["time"]
 
-[dependencies.random-access-storage]
-version = "6"
+# An experiment: neither is published yet.
+[dependencies.hypercore-storage-rs]
+path = "../ayo/hypercore-storage-rs"
 
-[dependencies.random-access-memory]
-version = "4"
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.random-access-disk]
-version = "4.1"
-default-features = false
+# What hypercore-storage-rs encodes its rows with. Renamed as its library has the same name as our
+# own compact-encoding.
+[dependencies.compact_encoding_rs]
+package = "compact-encoding-rs"
+path = "../ayo/compact-encoding-rs"
 
 [dev-dependencies]
+data-encoding = "2.11.1"
 anyhow = "1.0.105"
 proptest = "1.12.0"
 proptest-derive = "0.9.0"
-data-encoding = "2.11.1"
-remove_dir_all = "1.0.0"
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", default-features = false, features = ["macros", "rt", "rt-multi-thread", "io-util", "net", "time", "test-util"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 uint24le_framing = { version = "0.2.1" }
 tokio-test = "0.4"
 rusty_nodejs_repl = "0.5"
-sha2 = "0.11"
 criterion = { version = "0.8", features = ["async_tokio"] }
 test-log = { version = "0.2.21", default-features = false, features = ["trace"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-
-[features]
-default = ["sparse", "cache"]
-sparse = ["random-access-disk/sparse"]
-cache = ["moka"]
-# Used only in interoperability tests under tests/js-interop which use the javascript version of hypercore
-# to verify that this crate works. To run them, use:
-# cargo test --features js-interop-tests
-js_interop_tests = []
 
 [[bench]]
 name = "memory"

@@ -9,7 +9,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -29,16 +29,13 @@ use range_set_blaze::RangeSetBlaze;
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    AppendOutcome, Hypercore, HypercoreError, Info, PartialKeypair,
-    core::inner::{
-        CreateProofFuture, HypercoreInner, MissingNodesFuture, VerifyAndApplyProofFuture,
-    },
+    AppendOutcome, Hypercore, HypercoreError, Info, PartialKeypair, core::inner::HypercoreInner,
 };
 use hypercore_schema::{RequestBlock, RequestSeek, RequestUpgrade};
 
 pub use download::{Download, DownloadDoneFuture, DownloadRange};
 pub use events::Event;
-pub use update::{UpdateFuture, UpdateOptions};
+pub use update::{PeerBlockCount, UpdateFuture, UpdateOptions};
 
 use async_broadcast::Receiver;
 
@@ -47,7 +44,7 @@ pub trait CoreInfo {
     /// Get core info (see: [`crate::Hypercore::info`]
     fn info(&self) -> impl Future<Output = Info> + Send;
     /// Get the key_pair (see: [`crate::Hypercore::key_pair`]
-    fn key_pair(&self) -> impl Future<Output = PartialKeypair> + Send;
+    fn key_pair(&self) -> impl Future<Output = Option<PartialKeypair>> + Send;
 }
 
 /// Error for ReplicationMethods trait
@@ -146,6 +143,7 @@ fn block_index_of_request_id(request_id: u64) -> Option<u64> {
 
 /// Which blocks a remote peer says it has. Stored as a set of ranges, because peers announce
 /// what they have as contiguous runs, so this stays small even for long cores.
+#[derive(Debug)]
 struct RemoteBitfield(RangeSetBlaze<u64>);
 
 impl RemoteBitfield {
@@ -163,6 +161,17 @@ impl RemoteBitfield {
             .ranges()
             .find(|range| *range.end() >= index)
             .map(|range| (*range.start()).max(index))
+    }
+
+    fn count_in(&self, blocks: &std::ops::Range<u64>) -> u64 {
+        self.0
+            .ranges()
+            .map(|run| {
+                let start = blocks.start.max(*run.start());
+                let end = blocks.end.min(run.end().saturating_add(1));
+                end.saturating_sub(start)
+            })
+            .sum()
     }
 
     fn set_range(&mut self, start: u64, length: u64, value: bool) {
@@ -215,6 +224,7 @@ pub(crate) struct PeerSyncState {
     length_acked: AtomicU64,
     /// An upgrade [`Request`] is on the wire and its [`Data`] has not been applied yet.
     upgrade_inflight: AtomicBool,
+    remote_bitfield: Mutex<RemoteBitfield>,
 }
 
 impl Default for PeerSyncState {
@@ -228,6 +238,7 @@ impl Default for PeerSyncState {
             remote_can_upgrade: AtomicBool::default(),
             length_acked: AtomicU64::default(),
             upgrade_inflight: AtomicBool::default(),
+            remote_bitfield: Mutex::new(RemoteBitfield::new()),
         }
     }
 }
@@ -241,15 +252,20 @@ impl PeerSyncState {
         length_acked / set_length_acked: u64,
         upgrade_inflight / set_upgrade_inflight: bool,
     }
+
+    fn remote_bitfield(&self) -> MutexGuard<'_, RemoteBitfield> {
+        self.remote_bitfield.lock().unwrap()
+    }
 }
 
 // ── PeerState ──────────────────────────────────────────────────────────────────
 
 struct PeerState {
     can_upgrade: bool,
-    remote_bitfield: RemoteBitfield,
     remote_uploading: bool,
     remote_downloading: bool,
+    /// The peer can send us the core's manifest.
+    remote_has_manifest: bool,
     /// The subset of this state the core can observe. See [`PeerSyncState`].
     shared: Arc<PeerSyncState>,
 }
@@ -258,9 +274,9 @@ impl Default for PeerState {
     fn default() -> Self {
         Self {
             can_upgrade: true,
-            remote_bitfield: RemoteBitfield::new(),
             remote_uploading: true,
             remote_downloading: true,
+            remote_has_manifest: false,
             shared: Arc::new(PeerSyncState::default()),
         }
     }
@@ -277,31 +293,14 @@ struct ChannelState {
     outgoing: VecDeque<Vec<Message>>,
     pending_send: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
 
-    // Incoming Requests and Data, each handled one at a time in arrival order. They queue
-    // rather than being dropped while the previous one is in flight: the peer never re-sends
-    // a request, so a dropped upgrade request (or its answer) stalls this channel for good.
+    // Incoming Requests and Data, handled one of each per poll in arrival order.
     incoming_requests: VecDeque<Request>,
     incoming_data: VecDeque<Data>,
 
-    // Incoming Request → create_proof
-    pending_create_proof: Option<CreateProofFuture>,
-    pending_create_proof_id: u64,
-    pending_create_proof_fork: u64,
-
-    // Incoming Data → verify_and_apply_proof
-    pending_verify_apply: Option<VerifyAndApplyProofFuture>,
-    /// The block `pending_verify_apply` is storing, if its `Data` had one.
-    block_being_applied: Option<u64>,
-    /// The Data being applied carries an upgrade, so `upgrade_inflight` clears once it is.
-    pending_data_has_upgrade: bool,
-
-    // Block request queue: each index needs a missing_nodes call before we
-    // can send the Request message.
+    /// Blocks that waiting `get`s asked for and this peer has, not requested yet.
     pending_request_indices: VecDeque<u64>,
-    pending_missing_nodes: Option<(u64, MissingNodesFuture)>,
     /// Blocks claimed for a request to this peer (see [`HypercoreInner::try_claim_block_request`])
-    /// whose `Data` or `NoData` has not arrived yet, including ones still waiting on
-    /// `missing_nodes`, with when each was claimed. It caps download-range requests at
+    /// whose `Data` or `NoData` has not arrived yet, with when each was claimed. It caps download-range requests at
     /// [`MAX_BLOCK_REQUESTS_IN_FLIGHT_PER_PEER`], and a request older than
     /// [`BLOCK_REQUEST_TIMEOUT`] is released so the block can be asked for again.
     blocks_requested_in_flight: BTreeMap<u64, tokio::time::Instant>,
@@ -318,6 +317,14 @@ struct ChannelState {
 
     // Core events (Get / Have / DataUpgrade / Upgrade)
     core_events: async_broadcast::Receiver<events::Event>,
+}
+
+fn asks_only_for_manifest(request: &Request) -> bool {
+    request.manifest
+        && request.block.is_none()
+        && request.hash.is_none()
+        && request.seek.is_none()
+        && request.upgrade.is_none()
 }
 
 impl ChannelState {
@@ -337,14 +344,7 @@ impl ChannelState {
             pending_send: None,
             incoming_requests: VecDeque::new(),
             incoming_data: VecDeque::new(),
-            pending_create_proof: None,
-            pending_create_proof_id: 0,
-            pending_create_proof_fork: 0,
-            pending_verify_apply: None,
-            block_being_applied: None,
-            pending_data_has_upgrade: false,
             pending_request_indices: VecDeque::new(),
-            pending_missing_nodes: None,
             blocks_requested_in_flight: BTreeMap::new(),
             block_request_timeout: None,
             blocks_this_peer_did_not_serve: BTreeSet::new(),
@@ -406,132 +406,24 @@ impl ChannelState {
             cx.waker().wake_by_ref();
         }
 
-        // ── Drive pending_missing_nodes ────────────────────────────────────────
-        if let Some((index, ref mut fut)) = self.pending_missing_nodes {
-            match Pin::new(fut).poll(cx) {
-                Poll::Ready(Ok(nodes)) => {
-                    self.pending_missing_nodes = None;
-                    if !self.state.remote_bitfield.get(index)
-                        || self.state.shared.remote_length() <= index
-                    {
-                        self.release_block_request(index, inner);
-                    } else {
-                        let info = inner.info();
-                        trace!(
-                            index,
-                            our_length = info.length,
-                            peer_length = self.state.shared.remote_length(),
-                            "send Request (block)"
-                        );
-                        self.outgoing.push_back(vec![Message::Request(Request {
-                            id: block_request_id(index),
-                            fork: info.fork,
-                            block: Some(RequestBlock { index, nodes }),
-                            hash: None,
-                            seek: None,
-                            upgrade: None,
-                            manifest: false,
-                            priority: 42,
-                        })]);
-                        cx.waker().wake_by_ref();
-                    }
-                    if let Some(next) = self.next_block_to_request(inner) {
-                        self.pending_missing_nodes =
-                            Some((next, inner.missing_nodes_from_merkle_tree_index(next * 2)));
-                        cx.waker().wake_by_ref();
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => {}
-            }
-        } else if let Some(index) = self.next_block_to_request(inner) {
-            self.pending_missing_nodes =
-                Some((index, inner.missing_nodes_from_merkle_tree_index(index * 2)));
+        // ── Request a block ────────────────────────────────────────────────────
+        // Blocks are fetched only for a waiting `get` or a download range, as in JS.
+        if let Some(index) = self.next_block_to_request(inner) {
+            self.request_block(index, inner)?;
             cx.waker().wake_by_ref();
         }
 
-        // ── Drive pending_create_proof ─────────────────────────────────────────
-        if self.pending_create_proof.is_none()
-            && let Some(request) = self.incoming_requests.pop_front()
-        {
-            self.pending_create_proof_id = request.id;
-            self.pending_create_proof_fork = request.fork;
-            self.pending_create_proof = Some(inner.create_proof(
-                request.block,
-                request.hash,
-                request.seek,
-                request.upgrade,
-            ));
-        }
-        if let Some(ref mut fut) = self.pending_create_proof {
-            match Pin::new(fut).poll(cx) {
-                Poll::Ready(Ok(maybe_proof)) => {
-                    let req_id = self.pending_create_proof_id;
-                    let req_fork = self.pending_create_proof_fork;
-                    self.pending_create_proof = None;
-                    if !self.incoming_requests.is_empty() {
-                        cx.waker().wake_by_ref();
-                    }
-                    let reply = match maybe_proof {
-                        Some(proof) => Message::Data(Data {
-                            request: req_id,
-                            fork: req_fork,
-                            hash: proof.hash,
-                            block: proof.block,
-                            seek: proof.seek,
-                            upgrade: proof.upgrade,
-                        }),
-                        // We can't serve it (say, a block we no longer have). Say so, as JS
-                        // does, so the peer asks someone else instead of waiting on us.
-                        None => {
-                            debug!(
-                                peer_id = self.state.shared.peer_id,
-                                request_id = req_id,
-                                "send NoData"
-                            );
-                            Message::NoData(NoData { request: req_id })
-                        }
-                    };
-                    self.outgoing.push_back(vec![reply]);
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => {}
-            }
+        // ── Answer a Request ───────────────────────────────────────────────────
+        if let Some(request) = self.incoming_requests.pop_front() {
+            self.answer_request(&request, inner)?;
+            cx.waker().wake_by_ref();
         }
 
-        // ── Drive pending_verify_apply ─────────────────────────────────────────
-        if self.pending_verify_apply.is_none()
-            && let Some(data) = self.incoming_data.pop_front()
-        {
-            // Answered, so another block can be requested, but this one stays claimed until it is
-            // stored. Until then it counts as missing, and would be requested again.
-            self.block_being_applied = data.block.as_ref().map(|block| block.index);
-            if let Some(index) = self.block_being_applied {
-                self.blocks_requested_in_flight.remove(&index);
-            }
-            self.pending_data_has_upgrade = data.upgrade.is_some();
-            self.pending_verify_apply = Some(inner.verify_and_apply_proof(data.into_proof()));
-        }
-        if let Some(ref mut fut) = self.pending_verify_apply {
-            match Pin::new(fut).poll(cx) {
-                // Nothing is requested on the back of a reply: blocks are fetched only for a
-                // waiting `get` or a download range (`next_block_to_request`), as in JS.
-                Poll::Ready(result) => {
-                    self.pending_verify_apply = None;
-                    // Whether or not it verified: one that failed can be requested again.
-                    if let Some(index) = self.block_being_applied.take() {
-                        inner.release_block_request(index, &self.state.shared);
-                    }
-                    if std::mem::take(&mut self.pending_data_has_upgrade) {
-                        self.state.shared.set_upgrade_inflight(false);
-                    }
-                    result?;
-                    // A request slot freed up, and the next Data may be queued.
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Pending => {}
-            }
+        // ── Apply a Data ───────────────────────────────────────────────────────
+        if let Some(data) = self.incoming_data.pop_front() {
+            self.apply_data(data, inner)?;
+            // A request slot freed up, and the next Data may be queued.
+            cx.waker().wake_by_ref();
         }
 
         // ── Release block requests that have gone unanswered too long ──────────
@@ -557,39 +449,147 @@ impl ChannelState {
         Poll::Pending
     }
 
+    /// Request a block claimed with [`Self::next_block_to_request`].
+    fn request_block(&mut self, index: u64, inner: &HypercoreInner) -> Result<(), HypercoreError> {
+        let shared = &self.state.shared;
+        if !shared.remote_bitfield().get(index) || shared.remote_length() <= index {
+            self.release_block_request(index, inner);
+            return Ok(());
+        }
+        let nodes = inner.missing_nodes_from_merkle_tree_index(index * 2)?;
+        let info = inner.info();
+        trace!(
+            index,
+            our_length = info.length,
+            peer_length = shared.remote_length(),
+            "send Request (block)"
+        );
+        self.outgoing.push_back(vec![Message::Request(Request {
+            id: block_request_id(index),
+            fork: info.fork,
+            block: Some(RequestBlock { index, nodes }),
+            hash: None,
+            seek: None,
+            upgrade: None,
+            manifest: false,
+            priority: 42,
+        })]);
+        Ok(())
+    }
+
+    fn answer_request(
+        &mut self,
+        request: &Request,
+        inner: &HypercoreInner,
+    ) -> Result<(), HypercoreError> {
+        let proof = inner.create_proof(
+            request.block.as_ref(),
+            request.hash.as_ref(),
+            request.seek.as_ref(),
+            request.upgrade.as_ref(),
+        )?;
+        let reply = match proof {
+            Some(proof) => Message::Data(Data {
+                request: request.id,
+                fork: request.fork,
+                hash: proof.hash,
+                block: proof.block,
+                seek: proof.seek,
+                upgrade: proof.upgrade,
+                manifest: (request.manifest)
+                    .then(|| inner.manifest_needed_by_peers().map(Box::new))
+                    .flatten(),
+            }),
+            // We can't serve it (say, a block we no longer have). Say so, as JS does, so the peer
+            // asks someone else instead of waiting on us.
+            None => {
+                debug!(
+                    peer_id = self.state.shared.peer_id,
+                    request_id = request.id,
+                    "send NoData"
+                );
+                Message::NoData(NoData {
+                    request: request.id,
+                })
+            }
+        };
+        self.outgoing.push_back(vec![reply]);
+        Ok(())
+    }
+
+    fn apply_data(&mut self, data: Data, inner: &HypercoreInner) -> Result<(), HypercoreError> {
+        let block_index = data.block.as_ref().map(|block| block.index);
+        let has_upgrade = data.upgrade.is_some();
+        let result = inner.verify_and_apply_proof(&data.into_proof());
+        // Whether or not it verified: one that failed can be requested again.
+        if let Some(index) = block_index {
+            self.release_block_request(index, inner);
+        }
+        if has_upgrade {
+            self.state.shared.set_upgrade_inflight(false);
+        }
+        result.map(|_| ())
+    }
+
     fn on_message(&mut self, message: Message, inner: &HypercoreInner) {
         match message {
             Message::Synchronize(msg) => self.on_synchronize(&msg, inner),
-            Message::Request(request) => {
-                if self.pending_create_proof.is_some() {
-                    trace!(
-                        request_id = request.id,
-                        queued_requests = self.incoming_requests.len() + 1,
-                        "recv Request while building a proof; queued"
-                    );
-                }
-                self.incoming_requests.push_back(request);
+            Message::Request(request) if asks_only_for_manifest(&request) => {
+                self.send_manifest(&request, inner)
             }
-            Message::Data(data) => {
-                if self.pending_verify_apply.is_some() {
-                    trace!(
-                        request_id = data.request,
-                        queued_data = self.incoming_data.len() + 1,
-                        "recv Data while applying a proof; queued"
-                    );
-                }
-                self.incoming_data.push_back(data);
-            }
+            Message::Request(request) => self.incoming_requests.push_back(request),
+            Message::Data(data) => self.incoming_data.push_back(data),
             Message::Range(Range {
                 start,
                 length,
                 drop,
             }) => {
-                self.state.remote_bitfield.set_range(start, length, !drop);
+                self.state
+                    .shared
+                    .remote_bitfield()
+                    .set_range(start, length, !drop);
             }
             Message::NoData(NoData { request }) => self.on_no_data(request, inner),
             _ => {}
         }
+    }
+
+    /// Answer a request for nothing but our manifest. There is nothing to prove, and an empty core,
+    /// which JS hypercore 11 asks for its manifest like this, can't make a proof.
+    fn send_manifest(&mut self, request: &Request, inner: &HypercoreInner) {
+        let reply = match inner.manifest_needed_by_peers() {
+            Some(manifest) => Message::Data(Data {
+                request: request.id,
+                fork: inner.info().fork,
+                block: None,
+                hash: None,
+                seek: None,
+                upgrade: None,
+                manifest: Some(Box::new(manifest)),
+            }),
+            None => Message::NoData(NoData {
+                request: request.id,
+            }),
+        };
+        self.outgoing.push_back(vec![reply]);
+    }
+
+    /// Tells the peer about our core, and that we believe its length is `remote_length`.
+    fn synchronize_message(
+        &self,
+        inner: &HypercoreInner,
+        info: &crate::Info,
+        remote_length: u64,
+    ) -> Message {
+        Message::Synchronize(Synchronize {
+            fork: info.fork,
+            length: info.length,
+            remote_length,
+            can_upgrade: self.state.can_upgrade,
+            uploading: true,
+            downloading: true,
+            has_manifest: inner.manifest_needed_by_peers().is_some(),
+        })
     }
 
     fn on_synchronize(&mut self, msg: &Synchronize, inner: &HypercoreInner) {
@@ -617,20 +617,14 @@ impl ChannelState {
         shared.set_length_acked(if same_fork { msg.remote_length } else { 0 });
         self.state.remote_uploading = msg.uploading;
         self.state.remote_downloading = msg.downloading;
+        self.state.remote_has_manifest = msg.has_manifest;
 
         // Like JS `onsync`'s `signalUpgrade`, also answer when we are ahead: the peer only
         // requests an upgrade once we have acked its length, and every Synchronize we sent
         // before this one carried our older view of it.
         if first_sync || (same_fork && info.length > msg.length) {
-            self.outgoing
-                .push_back(vec![Message::Synchronize(Synchronize {
-                    fork: info.fork,
-                    length: info.length,
-                    remote_length: self.state.shared.remote_length(),
-                    can_upgrade: self.state.can_upgrade,
-                    uploading: true,
-                    downloading: true,
-                })]);
+            let reply = self.synchronize_message(inner, &info, self.state.shared.remote_length());
+            self.outgoing.push_back(vec![reply]);
         }
 
         self.maybe_request_upgrade(inner);
@@ -782,7 +776,12 @@ impl ChannelState {
                 if missing >= end {
                     break;
                 }
-                let Some(peer_has) = self.state.remote_bitfield.first_at_or_after(missing) else {
+                let Some(peer_has) = self
+                    .state
+                    .shared
+                    .remote_bitfield()
+                    .first_at_or_after(missing)
+                else {
                     break;
                 };
                 if peer_has != missing {
@@ -849,7 +848,9 @@ impl ChannelState {
                 start: info.length,
                 length: remote_length - info.length,
             }),
-            manifest: false,
+            // Without it we could not verify the upgrade. A peer that does not offer one has a
+            // compat core, which needs none.
+            manifest: self.state.remote_has_manifest && inner.manifest().is_none(),
             priority: 42, // TODO
         })]);
         true
@@ -863,14 +864,7 @@ impl ChannelState {
         } else {
             0
         };
-        let mut messages = vec![Message::Synchronize(Synchronize {
-            fork: info.fork,
-            length: info.length,
-            remote_length,
-            can_upgrade: self.state.can_upgrade,
-            uploading: true,
-            downloading: true,
-        })];
+        let mut messages = vec![self.synchronize_message(inner, &info, remote_length)];
         // Every run of blocks we hold, not just the contiguous prefix: a reader that has
         // streamed part of a feed can serve those blocks to peers that connect later. (JS
         // sends the prefix and answers `Want` with bitfield pages; Rust handles neither
@@ -895,7 +889,7 @@ impl ChannelState {
         match event {
             events::Event::Get(evt) => {
                 if self.state.shared.remote_length() > evt.index
-                    && self.state.remote_bitfield.get(evt.index)
+                    && self.state.shared.remote_bitfield().get(evt.index)
                 {
                     self.pending_request_indices.push_back(evt.index);
                 }
@@ -922,15 +916,9 @@ impl ChannelState {
                     peer_length = self.state.shared.remote_length(),
                     "send Synchronize (data upgrade)"
                 );
-                self.outgoing
-                    .push_back(vec![Message::Synchronize(Synchronize {
-                        fork: info.fork,
-                        length: info.length,
-                        remote_length: self.state.shared.remote_length(),
-                        downloading: true,
-                        uploading: true,
-                        can_upgrade: self.state.can_upgrade,
-                    })]);
+                let message =
+                    self.synchronize_message(inner, &info, self.state.shared.remote_length());
+                self.outgoing.push_back(vec![message]);
             }
             // Pure wake-ups. `Upgrade` is handled by the `maybe_request_upgrade` re-check that
             // runs every poll, `DownloadRequested` by the download-range scan that runs every
@@ -951,7 +939,7 @@ struct ConnectionReplicator {
     inner: HypercoreInner,
     protocol: Protocol,
     discovery_key: [u8; 32],
-    public_key: [u8; 32],
+    key: [u8; 32],
     pending_open: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
     channel_state: Option<ChannelState>,
 }
@@ -959,13 +947,13 @@ struct ConnectionReplicator {
 impl ConnectionReplicator {
     fn new(inner: HypercoreInner, stream: impl CipherTrait + 'static) -> Self {
         let protocol = Protocol::new(Box::new(stream));
-        let public_key = inner.key_pair().public.to_bytes();
-        let discovery_key = discovery_key(&public_key);
+        let key = inner.key();
+        let discovery_key = discovery_key(&key);
         Self {
             inner,
             protocol,
             discovery_key,
-            public_key,
+            key,
             pending_open: None,
             channel_state: None,
         }
@@ -1005,12 +993,12 @@ impl ConnectionReplicator {
         match event {
             hypercore_protocol::Event::Handshake(_) => {
                 if self.protocol.is_initiator() {
-                    self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
+                    self.pending_open = Some(Box::pin(self.protocol.open(self.key)));
                 }
             }
             hypercore_protocol::Event::DiscoveryKey(dkey) => {
                 if self.discovery_key == dkey {
-                    self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
+                    self.pending_open = Some(Box::pin(self.protocol.open(self.key)));
                 } else {
                     warn!("Got discovery key for different core: {dkey:?}");
                 }
@@ -1205,7 +1193,7 @@ impl Hypercore {
     /// Only one replicator can be attached at a time; calling this again replaces
     /// the previous one.
     pub fn attach_replicator(&self, replicator: Replicator) {
-        *self.inner.background.lock().unwrap() = Some(Box::pin(replicator));
+        *self.background.lock().unwrap() = Some(Box::pin(replicator));
         // Wake gets already waiting with nothing to drive, so they start driving this one.
         self.inner.send_event(events::PeerSync {});
     }

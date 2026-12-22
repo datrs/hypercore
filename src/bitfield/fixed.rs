@@ -1,5 +1,5 @@
-pub(crate) const FIXED_BITFIELD_LENGTH: usize = 1024;
-pub(crate) const FIXED_BITFIELD_BYTES_LENGTH: usize = FIXED_BITFIELD_LENGTH * 4;
+const FIXED_BITFIELD_LENGTH: usize = 1024;
+const FIXED_BITFIELD_BYTES_LENGTH: usize = FIXED_BITFIELD_LENGTH * 4;
 pub(crate) const FIXED_BITFIELD_BITS_LENGTH: usize = FIXED_BITFIELD_BYTES_LENGTH * 8;
 // u32 has 4 bytes and a byte has 8 bits
 const FIXED_BITFIELD_BITS_PER_ELEM: u32 = 4 * 8;
@@ -10,54 +10,34 @@ use std::convert::TryInto;
 /// see:
 /// https://github.com/holepunchto/bits-to-bytes/blob/main/index.js
 /// for implementations.
-/// TODO: This has been split into segments on the Javascript side "for improved disk performance":
-/// https://github.com/hypercore-protocol/hypercore/commit/6392021b11d53041a446e9021c7d79350a052d3d
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FixedBitfield {
-    pub(crate) dirty: bool,
     bitfield: [u32; FIXED_BITFIELD_LENGTH],
 }
 
 impl FixedBitfield {
     pub(crate) fn new() -> Self {
         Self {
-            dirty: false,
             bitfield: [0; FIXED_BITFIELD_LENGTH],
         }
     }
 
-    pub(crate) fn from_data(data_index: usize, data: &[u8]) -> Self {
+    /// `None` if `bytes` is not a whole page.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != FIXED_BITFIELD_BYTES_LENGTH {
+            return None;
+        }
         let mut bitfield = [0; FIXED_BITFIELD_LENGTH];
-        if data.len() >= data_index + 4 {
-            let mut i = data_index;
-            let limit = std::cmp::min(data_index + FIXED_BITFIELD_BYTES_LENGTH, data.len()) - 4;
-            while i <= limit {
-                let value: u32 = (data[i] as u32)
-                    | ((data[i + 1] as u32) << 8)
-                    | ((data[i + 2] as u32) << 16)
-                    | ((data[i + 3] as u32) << 24);
-                bitfield[i / 4] = value;
-                i += 4;
-            }
+        for (element, element_bytes) in bitfield.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *element = u32::from_le_bytes(*element_bytes);
         }
-        Self {
-            dirty: false,
-            bitfield,
-        }
+        Some(Self { bitfield })
     }
 
-    pub(crate) fn to_bytes(&self) -> Box<[u8]> {
-        let mut data: [u8; FIXED_BITFIELD_BYTES_LENGTH] = [0; FIXED_BITFIELD_BYTES_LENGTH];
-        let mut i = 0;
-        for elem in self.bitfield {
-            let bytes = &elem.to_le_bytes();
-            data[i] = bytes[0];
-            data[i + 1] = bytes[1];
-            data[i + 2] = bytes[2];
-            data[i + 3] = bytes[3];
-            i += 4;
-        }
-        data.into()
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        (self.bitfield.iter())
+            .flat_map(|element| element.to_le_bytes())
+            .collect()
     }
 
     pub(crate) fn get(&self, index: u32) -> bool {
@@ -67,25 +47,6 @@ impl FixedBitfield {
             .try_into()
             .expect("Could not fit 64 bit integer to usize on this architecture");
         self.bitfield[i] & (1 << offset) != 0
-    }
-
-    pub(crate) fn set(&mut self, index: u32, value: bool) -> bool {
-        let n = FIXED_BITFIELD_BITS_PER_ELEM;
-        let offset = index & (n - 1);
-        let i: usize = ((index - offset) / n)
-            .try_into()
-            .expect("Could not fit 64 bit integer to usize on this architecture");
-        let mask = 1 << offset;
-
-        if value {
-            if (self.bitfield[i] & mask) != 0 {
-                return false;
-            }
-        } else if (self.bitfield[i] & mask) == 0 {
-            return false;
-        }
-        self.bitfield[i] ^= mask;
-        true
     }
 
     pub(crate) fn set_range(&mut self, start: u32, length: u32, value: bool) -> bool {
@@ -135,11 +96,6 @@ impl FixedBitfield {
     pub(crate) fn index_of(&self, value: bool, position: u32) -> Option<u32> {
         (position..FIXED_BITFIELD_BITS_LENGTH as u32).find(|&i| self.get(i) == value)
     }
-
-    /// Finds the last index of the value before given position. Returns None if not found.
-    pub(crate) fn last_index_of(&self, value: bool, position: u32) -> Option<u32> {
-        (0..position + 1).rev().find(|&i| self.get(i) == value)
-    }
 }
 
 #[cfg(test)]
@@ -158,37 +114,30 @@ mod tests {
         assert_value_range(&bitfield, 0, 9, false);
         assert_eq!(bitfield.index_of(true, 0), None);
         assert_eq!(bitfield.index_of(false, 0), Some(0));
-        assert_eq!(bitfield.last_index_of(true, 9), None);
-        assert_eq!(bitfield.last_index_of(false, 9), Some(9));
 
-        bitfield.set(0, true);
+        bitfield.set_range(0, 1, true);
         assert!(bitfield.get(0));
         assert_eq!(bitfield.index_of(true, 0), Some(0));
         assert_eq!(bitfield.index_of(false, 0), Some(1));
-        assert_eq!(bitfield.last_index_of(true, 9), Some(0));
-        assert_eq!(bitfield.last_index_of(false, 9), Some(9));
-        assert_eq!(bitfield.last_index_of(false, 0), None);
 
         assert_value_range(&bitfield, 1, 63, false);
-        bitfield.set(31, true);
+        bitfield.set_range(31, 1, true);
         assert!(bitfield.get(31));
         assert_eq!(bitfield.index_of(true, 1), Some(31));
         assert_eq!(bitfield.index_of(false, 31), Some(32));
 
         assert_value_range(&bitfield, 32, 32, false);
         assert!(!bitfield.get(32));
-        bitfield.set(32, true);
+        bitfield.set_range(32, 1, true);
         assert!(bitfield.get(32));
         assert_value_range(&bitfield, 33, 31, false);
 
         assert_value_range(&bitfield, 32760, 8, false);
         assert!(!bitfield.get(32767));
-        bitfield.set(32767, true);
+        bitfield.set_range(32767, 1, true);
         assert!(bitfield.get(32767));
         assert_value_range(&bitfield, 32760, 7, false);
         assert_eq!(bitfield.index_of(true, 33), Some(32767));
-        assert_eq!(bitfield.last_index_of(true, 9), Some(0));
-        assert_eq!(bitfield.last_index_of(true, 32766), Some(32));
     }
 
     #[test]
@@ -215,8 +164,6 @@ mod tests {
         assert_value_range(&bitfield, 31000, 50, false);
         assert_eq!(bitfield.index_of(true, 20), Some(30));
         assert_eq!(bitfield.index_of(false, 30), Some(30100));
-        assert_eq!(bitfield.last_index_of(true, 32000), Some(30099));
-        assert_eq!(bitfield.last_index_of(false, 30099), Some(29));
 
         bitfield.set_range(32750, 18, true);
         assert_value_range(&bitfield, 32750, 18, true);
@@ -224,5 +171,15 @@ mod tests {
         bitfield.set_range(32765, 3, false);
         assert_value_range(&bitfield, 32750, 15, true);
         assert_value_range(&bitfield, 32765, 3, false);
+    }
+
+    #[test]
+    fn bitfield_fixed_bytes_round_trip() {
+        let mut bitfield = FixedBitfield::new();
+        bitfield.set_range(3, 70, true);
+        bitfield.set_range(32767, 1, true);
+        let bytes = bitfield.to_bytes();
+        assert_eq!(FixedBitfield::from_bytes(&bytes), Some(bitfield));
+        assert_eq!(FixedBitfield::from_bytes(&bytes[1..]), None);
     }
 }

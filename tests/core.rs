@@ -2,17 +2,9 @@ pub mod common;
 
 use anyhow::Result;
 use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
-use hypercore::{GetOptions, Hypercore, HypercoreBuilder, PartialKeypair, Storage};
+use hypercore::{GetOptions, HypercoreBuilder, Storage};
 use hypercore_schema::{RequestBlock, RequestUpgrade};
 use tempfile::Builder;
-
-/// What a reader of `writer` is made with.
-fn public_key_only(writer: &Hypercore) -> PartialKeypair {
-    PartialKeypair {
-        public: writer.key_pair().public,
-        secret: None,
-    }
-}
 
 #[tokio::test]
 async fn hypercore_new() -> Result<()> {
@@ -57,7 +49,7 @@ async fn hypercore_make_read_only() -> Result<()> {
         let hypercore = create_hypercore(&dir.path().to_string_lossy()).await?;
         hypercore.append(b"Hello").await?;
         hypercore.append(b"World!").await?;
-        hypercore.key_pair().clone()
+        hypercore.key_pair().unwrap()
     };
     assert!(storage_contains_data(
         dir.path(),
@@ -69,7 +61,7 @@ async fn hypercore_make_read_only() -> Result<()> {
         assert_eq!(&hypercore.get(0).await?.unwrap(), b"Hello");
         assert_eq!(&hypercore.get(1).await?.unwrap(), b"World!");
         assert!(hypercore.make_read_only().await?);
-        hypercore.key_pair().clone()
+        hypercore.key_pair().unwrap()
     };
     assert!(read_key_pair.secret.is_none());
     assert!(!storage_contains_data(
@@ -152,40 +144,7 @@ async fn get_past_length_resolves_on_local_append() -> Result<()> {
     Ok(())
 }
 
-/// A read from disk that was polled once and then left alone, as a replicator paused partway
-/// through serving a block is, does not block the core's other operations on that file.
-#[tokio::test]
-async fn an_append_is_not_blocked_by_a_disk_read_polled_once_and_abandoned() -> Result<()> {
-    use std::{
-        future::Future,
-        task::{Context, Waker},
-        time::Duration,
-    };
-
-    let dir = Builder::new().prefix("paused_read").tempdir()?;
-    let core = HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
-        .build()
-        .await?;
-    core.append(b"first").await?;
-
-    let mut paused_get = std::pin::pin!(core.get(0));
-    let polled = paused_get
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()));
-    assert!(
-        polled.is_pending(),
-        "precondition: the read is waiting on the disk"
-    );
-
-    tokio::time::timeout(Duration::from_secs(5), core.append(b"second"))
-        .await
-        .expect("the append waited forever behind the paused read")?;
-    assert_eq!(paused_get.await?, Some(b"first".to_vec()));
-    Ok(())
-}
-
-/// On disk, where an append pauses part way for the others to run. Each one's data used to be
-/// written to the same place, leaving a block that does not match the tree.
+/// Two that both started from the same length would sign two different blocks at one index.
 #[tokio::test]
 async fn appends_at_the_same_time_queue() -> Result<()> {
     let dir = Builder::new().prefix("appends_queue").tempdir()?;
@@ -194,10 +153,12 @@ async fn appends_at_the_same_time_queue() -> Result<()> {
         .build()
         .await?;
     let blocks: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i; 10]).collect();
-    let outcomes = futures::future::join_all(blocks.iter().map(|block| core.append(block))).await;
-    for outcome in outcomes {
-        outcome?;
-    }
+    std::thread::scope(|scope| {
+        for block in &blocks {
+            let core = &core;
+            scope.spawn(move || futures::executor::block_on(core.append(block)).unwrap());
+        }
+    });
     drop(core);
 
     let core = HypercoreBuilder::new(Storage::new_disk(&path, false).await?)
@@ -214,8 +175,6 @@ async fn appends_at_the_same_time_queue() -> Result<()> {
     Ok(())
 }
 
-/// On disk, where each pauses part way for the other to run. Which step of one meets which step of
-/// the other depends on timing and on how many changes came before, so this goes round many times.
 #[tokio::test]
 async fn a_clear_and_an_append_at_the_same_time_queue() -> Result<()> {
     for changes_before in 0..40u64 {
@@ -249,8 +208,6 @@ async fn a_clear_and_an_append_at_the_same_time_queue() -> Result<()> {
     Ok(())
 }
 
-/// Clearing deletes everything between the stored blocks around the range, so it must know of a
-/// block that is being stored there.
 #[tokio::test]
 async fn a_clear_keeps_a_neighbouring_block_arriving_at_the_same_time() -> Result<()> {
     const LENGTH: u64 = 4;
@@ -262,11 +219,10 @@ async fn a_clear_keeps_a_neighbouring_block_arriving_at_the_same_time() -> Resul
     }
     for round in 0..40 {
         let dir = Builder::new().prefix("clear_and_receive").tempdir()?;
-        let reader =
-            HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
-                .key_pair(public_key_only(&writer))
-                .build()
-                .await?;
+        let reader = HypercoreBuilder::new(Storage::new_disk(dir.path(), true).await?)
+            .key(writer.key())
+            .build()
+            .await?;
         let block_proof = async |index: u64, upgrade: Option<RequestUpgrade>| -> Result<_> {
             let nodes = reader.missing_nodes(index).await?;
             let block = Some(RequestBlock { index, nodes });
@@ -335,7 +291,7 @@ async fn clear_the_only_block_a_reader_holds() -> Result<()> {
     }
     for held in 0..LENGTH {
         let mut reader = HypercoreBuilder::new(Storage::new_memory().await?)
-            .key_pair(public_key_only(&writer))
+            .key(writer.key())
             .build()
             .await?;
         let block = RequestBlock {
@@ -359,36 +315,6 @@ async fn clear_the_only_block_a_reader_holds() -> Result<()> {
     Ok(())
 }
 
-/// A `get` that has yet to read the block when it is cleared used to return the zeros left behind.
-#[tokio::test]
-async fn a_get_of_a_block_cleared_part_way_does_not_return_zeros() -> Result<()> {
-    use std::{
-        future::Future,
-        task::{Context, Waker},
-    };
-
-    let dir = Builder::new().prefix("get_and_clear").tempdir()?;
-    let path = dir.path().to_string_lossy().to_string();
-    let core = create_hypercore(&path).await?;
-    for index in 0..8u8 {
-        core.append(&[index + 1; 10]).await?;
-    }
-    drop(core);
-
-    // Opened again, so that the get starts by reading tree nodes from disk.
-    let mut core = open_hypercore(&path).await?;
-    let reader = core.clone();
-    let mut get = std::pin::pin!(reader.get_with_options(2, GetOptions::without_waiting()));
-    let polled = get.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    assert!(
-        polled.is_pending(),
-        "precondition: the get is waiting on the disk"
-    );
-    core.clear(2, 3).await?;
-    assert_eq!(get.await?, None);
-    Ok(())
-}
-
 #[tokio::test]
 async fn contiguous_length_after_clearing_a_block_survives_reopening() -> Result<()> {
     for length in 2..8u64 {
@@ -403,6 +329,47 @@ async fn contiguous_length_after_clearing_a_block_survives_reopening() -> Result
         drop(core);
         let reopened = open_hypercore(&path).await?;
         assert_eq!(reopened.info().contiguous_length, 1, "length {length}");
+    }
+    Ok(())
+}
+
+/// Such a core's only copy of its secret key may be in these files.
+#[tokio::test]
+async fn a_hypercore_10_directory_is_refused_and_left_alone() -> Result<()> {
+    let dir = Builder::new().prefix("hypercore_10").tempdir()?;
+    let oplog = dir.path().join("oplog");
+    std::fs::write(&oplog, b"header")?;
+    for overwrite in [false, true] {
+        let error = Storage::new_disk(dir.path(), overwrite).await.unwrap_err();
+        assert!(error.to_string().contains("hypercore 10"), "{error}");
+    }
+    assert_eq!(std::fs::read(&oplog)?, b"header");
+    Ok(())
+}
+
+/// A page of the bitfield covers 32,768 blocks.
+#[tokio::test]
+async fn which_blocks_are_stored_survives_reopening_a_core_of_many_blocks() -> Result<()> {
+    const PAGE: u64 = 32768;
+    for length in [10_000, PAGE, 2 * PAGE + 100] {
+        let dir = Builder::new().prefix("many_blocks").tempdir()?;
+        let path = dir.path().to_string_lossy().to_string();
+        let mut core = create_hypercore(&path).await?;
+        core.append_batch(vec![b"x"; length as usize]).await?;
+        core.clear(length - 10, length - 9).await?;
+        let info = core.info();
+        drop(core);
+
+        let reopened = open_hypercore(&path).await?;
+        assert_eq!(reopened.info(), info, "length {length}");
+        for index in 0..length + 4 * PAGE {
+            let is_stored = index < length && index != length - 10;
+            assert_eq!(
+                reopened.has(index),
+                is_stored,
+                "length {length}, block {index}"
+            );
+        }
     }
     Ok(())
 }
