@@ -1,7 +1,6 @@
 use anyhow::Result;
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SigningKey, VerifyingKey};
-use sha2::{Digest, Sha256};
-use std::{io::prelude::*, path::Path};
+use std::path::Path;
 
 use hypercore::{Hypercore, HypercoreBuilder, PartialKeypair, Storage};
 
@@ -17,14 +16,6 @@ const TEST_SECRET_KEY_BYTES: [u8; SECRET_KEY_LENGTH] = [
     0x51, 0x0b, 0x71, 0x14, 0x15, 0xf3, 0x31, 0xf6, 0xfa, 0x9e, 0xf2, 0xbf, 0x23, 0x5f, 0x2f, 0xfe,
 ];
 
-#[derive(PartialEq, Debug)]
-pub struct HypercoreHash {
-    pub bitfield: Option<String>,
-    pub data: Option<String>,
-    pub oplog: Option<String>,
-    pub tree: Option<String>,
-}
-
 pub fn get_test_key_pair() -> PartialKeypair {
     let public = VerifyingKey::from_bytes(&TEST_PUBLIC_KEY_BYTES).unwrap();
     let signing_key = SigningKey::from_bytes(&TEST_SECRET_KEY_BYTES);
@@ -34,9 +25,8 @@ pub fn get_test_key_pair() -> PartialKeypair {
 }
 
 pub async fn create_hypercore(work_dir: &str) -> Result<Hypercore> {
-    let path = Path::new(work_dir).to_owned();
     let key_pair = get_test_key_pair();
-    let storage = Storage::new_disk(&path, true).await?;
+    let storage = Storage::new_disk(Path::new(work_dir), true).await?;
     Ok(HypercoreBuilder::new(storage)
         .key_pair(key_pair)
         .build()
@@ -44,52 +34,15 @@ pub async fn create_hypercore(work_dir: &str) -> Result<Hypercore> {
 }
 
 pub async fn open_hypercore(work_dir: &str) -> Result<Hypercore> {
-    let path = Path::new(work_dir).to_owned();
-    let storage = Storage::new_disk(&path, false).await?;
+    let storage = Storage::new_disk(Path::new(work_dir), false).await?;
     Ok(HypercoreBuilder::new(storage).open(true).build().await?)
 }
 
-pub fn create_hypercore_hash(dir: &str) -> HypercoreHash {
-    let bitfield = hash_file(format!("{dir}/bitfield"));
-    let data = hash_file(format!("{dir}/data"));
-    let oplog = hash_file(format!("{dir}/oplog"));
-    let tree = hash_file(format!("{dir}/tree"));
-    HypercoreHash {
-        bitfield,
-        data,
-        oplog,
-        tree,
-    }
-}
-
-pub fn hash_file(file: String) -> Option<String> {
-    let path = std::path::Path::new(&file);
-    if !path.exists() {
-        None
-    } else {
-        let hash_bytes = Sha256::digest(std::fs::read(path).unwrap());
-        let hash = data_encoding::HEXUPPER.encode(&hash_bytes);
-        // Empty file has this hash, don't make a difference between missing and empty file. Rust
-        // is much easier and performant to write if the empty file is created.
-        if hash == *"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855" {
-            None
-        } else {
-            Some(hash)
-        }
-    }
-}
-
+/// Whether any file of the database in `dir` contains `data`.
 pub fn storage_contains_data(dir: &Path, data: &[u8]) -> bool {
-    for file_name in ["bitfield", "data", "oplog", "tree"] {
-        let file_path = dir.join(file_name);
-        let mut file = std::fs::File::open(file_path).unwrap();
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).unwrap();
-        if is_sub(&buffer, data) {
-            return true;
-        }
-    }
-    false
+    std::fs::read_dir(dir.join("db"))
+        .unwrap()
+        .any(|entry| is_sub(&std::fs::read(entry.unwrap().path()).unwrap(), data))
 }
 
 fn is_sub<T: PartialEq>(haystack: &[T], needle: &[T]) -> bool {

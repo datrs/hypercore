@@ -1,193 +1,128 @@
+//! JS hypercore 11 and this crate take turns on one core on disk.
+#![cfg(unix)]
 pub mod common;
 pub mod js;
-use std::sync::Once;
+
+use std::{path::Path, process::Command};
 
 use anyhow::Result;
-use common::{create_hypercore, create_hypercore_hash, open_hypercore};
-use hypercore::GetOptions;
-use js::{cleanup, install, js_run_step, prepare_test_set};
+use common::{create_hypercore, get_test_key_pair, open_hypercore};
+use hypercore::{GetOptions, HypercoreBuilder, Manifest, Storage};
+use js::node_modules;
 
-const TEST_SET_JS_FIRST: &str = "jsfirst";
-const TEST_SET_RS_FIRST: &str = "rsfirst";
+const LARGE_BLOCK: [u8; 4096 * 3] = [b'a'; 4096 * 3];
 
-static INIT: Once = Once::new();
-fn init() {
-    INIT.call_once(|| {
-        // run initialization here
-        cleanup();
-        install();
-    });
+/// Runs a step of `tests/js/interop.js` on the core in `dir`.
+fn js_step(step: &str, dir: &str) {
+    let script = Path::new(&node_modules()).with_file_name("interop.js");
+    let output = Command::new("node")
+        .arg(script)
+        .args([step, dir])
+        .output()
+        .expect("Unable to run node");
+    assert!(
+        output.status.success(),
+        "JS step {step} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]
-#[cfg_attr(not(feature = "js_interop_tests"), ignore)]
-async fn js_interop_js_first() -> Result<()> {
-    init();
-    let work_dir = prepare_test_set(TEST_SET_JS_FIRST);
-    assert_eq!(create_hypercore_hash(&work_dir), step_0_hash());
-    js_run_step(1, TEST_SET_JS_FIRST);
-    assert_eq!(create_hypercore_hash(&work_dir), step_1_hash());
-    step_2_append_hello_world(&work_dir).await?;
-    assert_eq!(create_hypercore_hash(&work_dir), step_2_hash());
-    js_run_step(3, TEST_SET_JS_FIRST);
-    assert_eq!(create_hypercore_hash(&work_dir), step_3_hash());
-    step_4_append_with_flush(&work_dir).await?;
-    assert_eq!(create_hypercore_hash(&work_dir), step_4_hash());
-    js_run_step(5, TEST_SET_JS_FIRST);
-    assert_eq!(create_hypercore_hash(&work_dir), step_5_hash());
-    Ok(())
+async fn js_creates_a_core_and_rust_takes_turns_with_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path().to_str().unwrap();
+    js_step("create", dir);
+    append_hello_world(dir).await?;
+    js_step("readAndAppend", dir);
+    append_five(dir).await?;
+    js_step("clear", dir);
+    check_cleared(dir).await
 }
 
 #[tokio::test]
-#[cfg_attr(not(feature = "js_interop_tests"), ignore)]
-async fn js_interop_rs_first() -> Result<()> {
-    init();
-    let work_dir = prepare_test_set(TEST_SET_RS_FIRST);
-    assert_eq!(create_hypercore_hash(&work_dir), step_0_hash());
-    step_1_create(&work_dir).await?;
-    assert_eq!(create_hypercore_hash(&work_dir), step_1_hash());
-    js_run_step(2, TEST_SET_RS_FIRST);
-    assert_eq!(create_hypercore_hash(&work_dir), step_2_hash());
-    step_3_read_and_append_unflushed(&work_dir).await?;
-    assert_eq!(create_hypercore_hash(&work_dir), step_3_hash());
-    js_run_step(4, TEST_SET_RS_FIRST);
-    assert_eq!(create_hypercore_hash(&work_dir), step_4_hash());
-    step_5_clear_some(&work_dir).await?;
-    assert_eq!(create_hypercore_hash(&work_dir), step_5_hash());
+async fn rust_creates_a_core_and_js_takes_turns_with_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path().to_str().unwrap();
+    create_hypercore(dir).await?;
+    js_step("appendHelloWorld", dir);
+    read_and_append(dir).await?;
+    js_step("appendFive", dir);
+    clear(dir).await?;
+    js_step("checkCleared", dir);
     Ok(())
 }
 
-async fn step_1_create(work_dir: &str) -> Result<()> {
-    create_hypercore(work_dir).await?;
+/// Its key is its manifest's hash, so JS has to read the manifest to sign and verify.
+#[tokio::test]
+async fn js_appends_to_a_manifest_core_made_by_rust() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let key_pair = get_test_key_pair();
+    let manifest = Manifest::default_signer(key_pair.public.to_bytes());
+    HypercoreBuilder::new(Storage::new_disk(dir.path(), false).await?)
+        .manifest(manifest.clone())
+        .key_pair(key_pair)
+        .build()
+        .await?;
+    let dir = dir.path().to_str().unwrap();
+    js_step("appendHelloWorldToStoredCore", dir);
+
+    let core = open_hypercore(dir).await?;
+    assert_eq!(core.manifest(), Some(manifest));
+    assert_eq!(core.get(1).await?.unwrap(), b"World");
+    assert_eq!(core.append(b"signed by Rust").await?.length, 3);
     Ok(())
 }
 
-async fn step_2_append_hello_world(work_dir: &str) -> Result<()> {
-    let hypercore = open_hypercore(work_dir).await?;
+async fn append_hello_world(dir: &str) -> Result<()> {
     let batch: &[&[u8]] = &[b"Hello", b"World"];
-    let append_outcome = hypercore.append_batch(batch).await?;
-    assert_eq!(append_outcome.length, 2);
-    assert_eq!(append_outcome.byte_length, 10);
+    let outcome = open_hypercore(dir).await?.append_batch(batch).await?;
+    assert_eq!((outcome.length, outcome.byte_length), (2, 10));
     Ok(())
 }
 
-async fn step_3_read_and_append_unflushed(work_dir: &str) -> Result<()> {
-    let hypercore = open_hypercore(work_dir).await?;
-    let hello = hypercore.get(0).await?;
-    assert_eq!(hello.unwrap(), b"Hello");
-    let world = hypercore.get(1).await?;
-    assert_eq!(world.unwrap(), b"World");
-    let append_outcome = hypercore.append(b"first").await?;
-    assert_eq!(append_outcome.length, 3);
-    assert_eq!(append_outcome.byte_length, 15);
+async fn read_and_append(dir: &str) -> Result<()> {
+    let core = open_hypercore(dir).await?;
+    assert_eq!(core.get(0).await?.unwrap(), b"Hello");
+    assert_eq!(core.get(1).await?.unwrap(), b"World");
+    core.append(b"first").await?;
     let batch: &[&[u8]] = &[b"second", b"third"];
-    let append_outcome = hypercore.append_batch(batch).await?;
-    assert_eq!(append_outcome.length, 5);
-    assert_eq!(append_outcome.byte_length, 26);
-    let multi_block = &[0x61_u8; 4096 * 3];
-    let append_outcome = hypercore.append(multi_block).await?;
-    assert_eq!(append_outcome.length, 6);
-    assert_eq!(append_outcome.byte_length, 12314);
-    let batch: Vec<Vec<u8>> = vec![];
-    let append_outcome = hypercore.append_batch(&batch).await?;
-    assert_eq!(append_outcome.length, 6);
-    assert_eq!(append_outcome.byte_length, 12314);
-    let first = hypercore.get(2).await?;
-    assert_eq!(first.unwrap(), b"first");
-    let second = hypercore.get(3).await?;
-    assert_eq!(second.unwrap(), b"second");
-    let third = hypercore.get(4).await?;
-    assert_eq!(third.unwrap(), b"third");
-    let multi_block_read = hypercore.get(5).await?;
-    assert_eq!(multi_block_read.unwrap(), multi_block);
+    core.append_batch(batch).await?;
+    let outcome = core.append(&LARGE_BLOCK).await?;
+    assert_eq!((outcome.length, outcome.byte_length), (6, 12314));
     Ok(())
 }
 
-async fn step_4_append_with_flush(work_dir: &str) -> Result<()> {
-    let hypercore = open_hypercore(work_dir).await?;
+async fn append_five(dir: &str) -> Result<()> {
+    let core = open_hypercore(dir).await?;
+    assert_eq!(core.get(4).await?.unwrap(), b"third");
+    assert_eq!(core.get(5).await?.unwrap(), LARGE_BLOCK);
     for i in 0..5 {
-        let append_outcome = hypercore.append(&[i]).await?;
-        assert_eq!(append_outcome.length, (6 + i + 1) as u64);
-        assert_eq!(append_outcome.byte_length, (12314 + i as u64 + 1));
+        core.append(&[i]).await?;
     }
+    let info = core.info();
+    assert_eq!((info.length, info.byte_length), (11, 12319));
     Ok(())
 }
 
-async fn step_5_clear_some(work_dir: &str) -> Result<()> {
-    let mut hypercore = open_hypercore(work_dir).await?;
-    hypercore.clear(5, 6).await?;
-    hypercore.clear(7, 9).await?;
-    let info = hypercore.info();
-    assert_eq!(info.length, 11);
-    assert_eq!(info.byte_length, 12319);
+async fn clear(dir: &str) -> Result<()> {
+    let mut core = open_hypercore(dir).await?;
+    assert_eq!(core.info().contiguous_length, 11);
+    core.clear(5, 6).await?;
+    core.clear(7, 9).await?;
+    drop(core);
+    check_cleared(dir).await
+}
+
+async fn check_cleared(dir: &str) -> Result<()> {
+    let core = open_hypercore(dir).await?;
+    let info = core.info();
+    assert_eq!((info.length, info.byte_length), (11, 12319));
     assert_eq!(info.contiguous_length, 5);
-    let missing = hypercore
-        .get_with_options(5, GetOptions::without_waiting())
-        .await?;
-    assert_eq!(missing, None);
-    let missing = hypercore
-        .get_with_options(7, GetOptions::without_waiting())
-        .await?;
-    assert_eq!(missing, None);
-    let missing = hypercore
-        .get_with_options(8, GetOptions::without_waiting())
-        .await?;
-    assert_eq!(missing, None);
-    let third = hypercore.get(4).await?;
-    assert_eq!(third.unwrap(), b"third");
+    for index in 0..11 {
+        let block = core
+            .get_with_options(index, GetOptions::without_waiting())
+            .await?;
+        assert_eq!(block.is_none(), [5, 7, 8].contains(&index), "block {index}");
+    }
     Ok(())
-}
-
-fn step_0_hash() -> common::HypercoreHash {
-    common::HypercoreHash {
-        bitfield: None,
-        data: None,
-        oplog: None,
-        tree: None,
-    }
-}
-
-fn step_1_hash() -> common::HypercoreHash {
-    common::HypercoreHash {
-        bitfield: None,
-        data: None,
-        oplog: Some("A30BD5326139E8650F3D53CB43291945AE92796ABAEBE1365AC1B0C37D008936".into()),
-        tree: None,
-    }
-}
-
-fn step_2_hash() -> common::HypercoreHash {
-    common::HypercoreHash {
-        bitfield: Some("0E2E1FF956A39192CBB68D2212288FE75B32733AB0C442B9F0471E254A0382A2".into()),
-        data: Some("872E4E50CE9990D8B041330C47C9DDD11BEC6B503AE9386A99DA8584E9BB12C4".into()),
-        oplog: Some("C65A6867991D29FCF98B4E4549C1039CB5B3C63D891BA1EA4F0BB47211BA4B05".into()),
-        tree: Some("8577B24ADC763F65D562CD11204F938229AD47F27915B0821C46A0470B80813A".into()),
-    }
-}
-
-fn step_3_hash() -> common::HypercoreHash {
-    common::HypercoreHash {
-        bitfield: Some("DEC1593A7456C8C9407B9B8B9C89682DFFF33C3892BCC9D9F06956FEE0A1B949".into()),
-        data: Some("99EB5BC150A1102A7E50D15F90594660010B7FE719D54129065D1D417AA5015A".into()),
-        oplog: Some("5DCE3C7C86B0E129B32E5A07CA3DF668006A42F9D75399D6E4DB3F18256B8468".into()),
-        tree: Some("38788609A8634DC8D34F9AE723F3169ADB20768ACFDFF266A43B7E217750DD1E".into()),
-    }
-}
-
-fn step_4_hash() -> common::HypercoreHash {
-    common::HypercoreHash {
-        bitfield: Some("9B844E9378A7D13D6CDD4C1FF12FB313013E5CC472C6CB46497033563FE6B8F1".into()),
-        data: Some("AF3AC31CFBE1733C62496CF8E856D5F1EFB4B06CBF1E74204221C89E2F3E1CDE".into()),
-        oplog: Some("46E01E9CECDF6E7EA85807F65C5F3CEED96583F3BF97BC6835A6DA05E39FE8E9".into()),
-        tree: Some("26339A21D606A1F731B90E8001030651D48378116B06A9C1EF87E2538194C2C6".into()),
-    }
-}
-
-fn step_5_hash() -> common::HypercoreHash {
-    common::HypercoreHash {
-        bitfield: Some("40C9CED82AE0B7A397C9FDD14EEB7F70B74E8F1229F3ED931852591972DDC3E0".into()),
-        data: Some("D9FFCCEEE9109751F034ECDAE328672956B90A6E0B409C3173741B8A5D0E75AB".into()),
-        oplog: Some("803384F10871FB60E53A7F833E6E1E9729C6D040D960164077963092BBEBA274".into()),
-        tree: Some("26339A21D606A1F731B90E8001030651D48378116B06A9C1EF87E2538194C2C6".into()),
-    }
 }

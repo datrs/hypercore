@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is the **hypercore** crate, a Rust implementation of the Hypercore protocol - a secure, distributed append-only log. It aims for binary compatibility with the Javascript LTS version for disk storage while maintaining interoperability with the wire protocol.
+This is the **hypercore** crate, a Rust implementation of the Hypercore protocol - a secure, distributed append-only log. It stores cores as JS hypercore 11 does, and interoperates with its wire protocol.
 
 Key characteristics:
 - **100% Safe Rust**: Uses `#![forbid(unsafe_code)]`
@@ -17,8 +17,7 @@ The original JavaScript implementation of hypercore is located in  `/home/blake/
 We are moving from JS hypercore **v10.31.10** (the tag that checkout is on) to compatibility with
 JS hypercore **11**, so that a Rust hyperdrive can interoperate with the latest JS hyperdrive
 (13.x, on hypercore 11 and corestore 7). Hypercore 11 sources are at the `v11.*` tags of the
-same checkout. The on-disk format stays hypercore 10's for now; the wire protocol and manifests
-follow 11. `tests/js` installs both: `hypercore` (10.31.12) and `hypercore-v11`.
+same checkout. The on-disk format, wire protocol and manifests follow 11. `tests/js` installs both: `hypercore` (10.31.12) and `hypercore-v11`.
 
 ## Building and Testing
 
@@ -35,10 +34,6 @@ cargo clippy
 ```bash
 # Run a single test
 cargo test test_name
-
-# Run tests with specific runtime
-cargo test --no-default-features --features tokio
-cargo test --no-default-features --features async-std
 ```
 
 ### JavaScript interoperability tests
@@ -46,13 +41,8 @@ Live replication against JS hypercore (`tests/js_replication.rs`) runs in the pl
 on Unix. It uses the `rusty_nodejs_repl` crate to run a JS hypercore in Node.js and replicate
 with it over TCP, so Node.js and npm must be installed.
 
-The on-disk format checks (`tests/js_interop.rs`) are behind a feature, because their setup
-deletes and reinstalls `tests/js/node_modules` from the network on every run:
-```bash
-cargo test --features js_interop_tests
-```
-They run npm scripts (`tests/js/interop.js`) and check that both implementations produce
-identical on-disk results.
+In `tests/js_interop.rs`, JS hypercore 11 (`tests/js/interop.js`) and Rust take turns on one core on
+disk.
 
 ### Running examples
 ```bash
@@ -71,15 +61,17 @@ Favor reduced nesting wherever  possible.
 
 The `Hypercore` struct is the main entry point, built using `HypercoreBuilder`. Internally, it consists of:
 
-- **Oplog** (`oplog/`): Append-only operation log with dual-header structure for crash recovery. Headers alternate between two memory areas for atomic updates. Stores entries with CRC checksums.
+- **Storage** (`storage.rs`): a handle on one RocksDB database, on disk or in memory, through
+  `hypercore-storage-rs` (path dependency in `../ayo/`), and conversions to and from its rows. It
+  holds one core for now.
 
-- **MerkleTree** (`tree/`): Sparse merkle tree storing cryptographic hashes. Uses root indices to track tree state. Supports optional Moka cache for node lookups (with `cache` feature).
+- **HypercoreInnerInner** (`core/inner.rs`): the core's state in memory, behind a mutex. `commit`
+  writes every kind of change as one atomic batch, and only then applies it in memory.
 
-- **BlockStore** (`data/`): Stores actual data blocks indexed by position.
+- **MerkleTree** (`tree/`): Sparse merkle tree storing cryptographic hashes. Roots are in memory,
+  other nodes are read from storage, which caches them.
 
-- **Bitfield** (`bitfield/`): Tracks which blocks are available locally (for sparse replication). Has `fixed` and `dynamic` implementations.
-
-- **Storage** (`storage/`): Abstraction over storage backends (memory/disk). Splits data into four stores: `tree`, `data`, `bitfield`, and `oplog`. Non-WASM targets use `random-access-disk`; WASM uses `random-access-memory`.
+- **Bitfield** (`bitfield/`): Tracks which blocks are available locally (for sparse replication). Has `fixed` and `dynamic` implementations. Kept in memory, one row per page.
 
 ### Replication
 
@@ -94,16 +86,7 @@ Replication works by creating proofs in a source hypercore and verifying/applyin
 
 - **crypto/**: Cryptographic operations (signing, verification, hashing) using ed25519-dalek and blake2; `Manifest` itself is in `hypercore_schema`, `verifier.rs` signs and verifies tree heads by a core's key and manifest
 - **builder.rs**: Fluent API for constructing Hypercore instances
-- **common/**: Shared types including error types, store definitions, and internal utilities
-
-## Features
-
-Default features: `sparse`, `cache`
-
-- `tokio` / `async-std`: Choose async runtime (mutually exclusive, at least one required)
-- `sparse`: Enables sparse file support for disk storage
-- `cache`: Moka-based cache for merkle tree nodes
-- `js_interop_tests`: Enables Javascript interoperability tests (dev-only)
+- **common/**: Shared types including error types
 
 ## Code Style and Lints
 
@@ -127,8 +110,7 @@ Tests are organized in:
 
 ## Important Implementation Details
 
-- **Header structure**: Uses dual-header approach where headers alternate between two 4KB regions for atomic updates
-- **Oplog entries**: Each entry has an 8-byte "leader" (4-byte CRC + 4-byte length/flags)
-- **Storage flush**: Uses `skip_flush_count` for batching writes (mirrors JS `autoFlush`)
+- **Syncing**: a local append syncs the write-ahead log before it returns; blocks from peers don't
+- **Storage is synchronous**: reads and writes block the thread, with the core's mutex held
 - **Node indexing**: Uses flat-tree indices for merkle tree navigation
-- **Crash recovery**: Oplog design ensures consistency even if process crashes during write
+- **Crash recovery**: a batch is in the write-ahead log whole or not at all

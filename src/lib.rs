@@ -6,7 +6,6 @@
     non_local_definitions,
     missing_debug_implementations,
     //missing_docs,
-    clippy::unused_async,
     clippy::needless_pass_by_value,
     clippy::needless_pass_by_ref_mut,
     clippy::enum_glob_use
@@ -23,15 +22,11 @@
 //!
 //! This crate supports WASM with `cargo build --target=wasm32-unknown-unknown`.
 //!
-//! ## Features
+//! ## Storage
 //!
-//! ### `sparse` (default)
-//!
-//! When using disk storage, clearing values may create sparse files. On by default.
-//!
-//! ### `cache`
-//!
-//! Use a moka cache for merkle tree nodes to speed-up reading.
+//! Cores are stored as JS hypercore 11 stores them, in a RocksDB database, so either
+//! implementation can open what the other wrote (not both at once). Reads and writes block the
+//! calling thread. The functions that do them are `async` so that this can change.
 //!
 //! ## Example
 //! ```rust
@@ -73,22 +68,18 @@ mod builder;
 mod common;
 mod core;
 mod crypto;
-mod data;
-mod oplog;
 mod storage;
 mod tree;
 
-#[cfg(feature = "cache")]
-pub use crate::builder::CacheOptionsBuilder;
 pub use crate::{
     builder::HypercoreBuilder,
-    common::{HypercoreError, Store},
+    common::HypercoreError,
     core::{AppendOutcome, GetOptions, Hypercore, Info},
     crypto::{
         DEFAULT_NAMESPACE, Manifest, ManifestSigner, PartialKeypair, Prologue,
         generate_signing_key, sign, verify,
     },
-    storage::{Storage, StorageTraits},
+    storage::Storage,
 };
 pub use ed25519_dalek::{
     KEYPAIR_LENGTH, PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SecretKey, Signature, SignatureError,

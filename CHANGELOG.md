@@ -47,18 +47,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * **Breaking:** `Hypercore::key_pair` returns an `Option`: a replica made from a key has none. Use
   `Hypercore::key` to identify a core.
-* An oplog header too large for its 4096 byte slot, which takes a very large manifest, is an error
-  instead of overwriting what follows it.
+* **Breaking:** cores are stored as JS hypercore 11 stores them, in a RocksDB database, through
+  `hypercore-storage-rs` and `tinyrocks` instead of the `random-access-*` crates. Rust and JS
+  hypercore 11.42.0 can take turns on one core (`tests/js_interop.rs`). Cores in the hypercore 10
+  format can not be read: `Storage::new_disk` refuses their directory and leaves it alone.
+* Each change to a core is stored as one atomic batch. An append is synced once, before it returns.
+  Blocks from peers and clears are not synced, so a power loss can undo the latest of them, and the
+  blocks are downloaded again.
+* Storage is read and written on the calling thread, which blocks meanwhile.
+* A compat core's manifest is version 1, as in JS hypercore 11, instead of version 0. Its key and
+  signatures are the same.
+* `Hypercore::verify_and_apply_proof` returns `false` for a proof that changes nothing, and for an
+  upgrade to less than our length, which was an error that ended replication with the peer.
+* **Breaking:** `HypercoreError::EmptyStorage` and `CorruptStorage` no longer have a `store`, and
+  `HypercoreError::Storage` is new.
 * `Manifest` and its parts are now defined in `hypercore_schema` and re-exported here.
 * **Breaking:** `hypercore_schema` bumped to 0.4 and `hypercore-protocol` to 0.10.
 
 ### Removed
 
+* **Breaking:** `Storage::open`, `StorageTraits`, `Store`, `CacheOptionsBuilder`,
+  `HypercoreBuilder::node_cache_options`, and the features `sparse`, `cache` and `js_interop_tests`.
+  The database caches tree nodes itself, and the storage tests against JS now always run.
 * The public `encoding` module. It held only the manifest's `CompactEncoding` impls, which now
   live with `Manifest`.
 
 ### Fixed
 
+* A core with a replicator attached was never freed, as the two kept each other alive.
 * `Hypercore::copy_prologue` failed on a core without a signer when the source was longer than the
   prologue, as it copied proof nodes for the source's later blocks too.
 * Opening a core with more than 32,768 blocks panicked. Its data was not harmed, and it opens now.

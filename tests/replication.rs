@@ -81,6 +81,8 @@ async fn get_via_attached_replicator(writer: &Hypercore, reader: &Hypercore) -> 
         .expect("timed out waiting for attach_replicator get")
         .unwrap();
     writer_rep.abort();
+    // Until it has been dropped, it keeps the core open.
+    let _ = writer_rep.await;
     block
 }
 
@@ -759,7 +761,7 @@ async fn an_upgrade_request_that_arrives_while_a_block_proof_is_being_built_is_a
     const APPEND_COUNT: u64 = 20;
     let writer_storage_dir = tempfile::tempdir().unwrap();
     let writer = HypercoreBuilder::new(
-        Storage::new_disk(&writer_storage_dir.path().to_path_buf(), false)
+        Storage::new_disk(writer_storage_dir.path(), false)
             .await
             .unwrap(),
     )
@@ -1162,7 +1164,7 @@ async fn blocks_being_stored_are_not_requested_again() {
     let (writer, _) = make_writer_reader(&blocks).await;
     // On disk, so that storing a block takes a while.
     let reader_storage_dir = tempfile::tempdir().unwrap();
-    let reader_storage = Storage::new_disk(&reader_storage_dir.path().to_path_buf(), false)
+    let reader_storage = Storage::new_disk(reader_storage_dir.path(), false)
         .await
         .unwrap();
     let reader = HypercoreBuilder::new(reader_storage)
@@ -1238,8 +1240,8 @@ async fn a_manifest_hash_core_replicates_to_readers_with_its_manifest() {
     );
 }
 
-/// Reopening finds the key and manifest in storage: from unflushed oplog entries as well as from
-/// a flushed header, and the core goes on signing as before.
+/// Reopening finds the key and manifest in storage, and the core goes on signing as before. It can
+/// only be reopened if dropping a core with a replicator attached closes its storage.
 #[tokio::test]
 async fn a_manifest_hash_core_reopens_as_itself() {
     let dir = tempfile::tempdir().unwrap();
@@ -1280,12 +1282,13 @@ async fn a_manifest_must_fit_its_key_pair_and_storage() {
         public: other_signing_key.verifying_key(),
         secret: Some(other_signing_key),
     };
+    let stored = storage().await;
     let rejected = [
         HypercoreBuilder::new(Storage::new_memory().await.unwrap())
             .key_pair(other_key_pair)
             .manifest(manifest.clone()),
-        HypercoreBuilder::new(storage().await).manifest(other_manifest),
-        HypercoreBuilder::new(storage().await)
+        HypercoreBuilder::new(stored.clone()).manifest(other_manifest),
+        HypercoreBuilder::new(stored.clone())
             .manifest(manifest.clone())
             .open(true),
     ];
@@ -1296,7 +1299,7 @@ async fn a_manifest_must_fit_its_key_pair_and_storage() {
             "{error}"
         );
     }
-    HypercoreBuilder::new(storage().await)
+    HypercoreBuilder::new(stored)
         .manifest(manifest)
         .build()
         .await
@@ -1349,11 +1352,7 @@ async fn a_key_only_reader_replicates_a_compat_core() {
 #[tokio::test]
 async fn a_key_only_reader_reopens_as_itself() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = || async {
-        Storage::new_disk(&dir.path().to_path_buf(), false)
-            .await
-            .unwrap()
-    };
+    let storage = || async { Storage::new_disk(dir.path(), false).await.unwrap() };
     let (writer, manifest) = make_manifest_writer(Storage::new_memory().await.unwrap()).await;
     writer.append(b"hello").await.unwrap();
     drop(make_key_only_reader(storage().await, writer.key()).await);
@@ -1419,64 +1418,6 @@ async fn a_key_only_reader_rejects_another_cores_manifest_and_signature() {
     assert!(reader.verify_and_apply_proof(proof).await.unwrap());
     assert_eq!(reader.manifest(), Some(manifest));
     assert_eq!(reader.info().length, 1);
-}
-
-/// The header, manifest included, has a fixed size slot on disk. Too large a manifest must not
-/// write over what follows it.
-#[tokio::test]
-async fn a_manifest_too_large_for_the_header_is_an_error() {
-    let public = generate_signing_key().verifying_key().to_bytes();
-    let mut manifest = Manifest::default_signer(public);
-    manifest.version = 2;
-    manifest.user_data = Some(vec![0; 5000]);
-    let core = HypercoreBuilder::new(Storage::new_memory().await.unwrap())
-        .manifest(manifest)
-        .build();
-    let error = core.await.unwrap_err().to_string();
-    assert!(error.contains("too large"), "{error}");
-}
-
-/// Wherever applying the first upgrade is cut short, the core never reopens with a length it
-/// verified but without the manifest it verified that with.
-#[tokio::test]
-async fn the_manifest_is_stored_before_what_it_verified() {
-    let (writer, manifest) = make_manifest_writer(Storage::new_memory().await.unwrap()).await;
-    writer.append(b"hello").await.unwrap();
-    let proof = proof_with_manifest(&writer, Some(manifest)).await;
-
-    let mut polls_before_interruption = 0;
-    loop {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = || async {
-            Storage::new_disk(&dir.path().to_path_buf(), false)
-                .await
-                .unwrap()
-        };
-        let reader = make_key_only_reader(storage().await, writer.key()).await;
-        let mut applying = Box::pin(reader.verify_and_apply_proof(proof.clone()));
-        let mut finished = false;
-        for _ in 0..polls_before_interruption {
-            if futures::poll!(applying.as_mut()).is_ready() {
-                finished = true;
-                break;
-            }
-            // Let the storage operation it waits on complete.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        drop(applying);
-        drop(reader);
-
-        let reopened = make_key_only_reader(storage().await, writer.key()).await;
-        assert!(
-            reopened.info().length == 0 || reopened.manifest().is_some(),
-            "interrupted after {polls_before_interruption} polls"
-        );
-        if finished {
-            break;
-        }
-        polls_before_interruption += 1;
-    }
-    assert!(polls_before_interruption > 1);
 }
 
 /// Poll `condition` every few milliseconds until it holds, for up to 5 seconds.
@@ -1561,6 +1502,8 @@ async fn get_all_via_attached_replicator(server: &Hypercore, reader: &Hypercore)
         blocks.push(block.unwrap_or_else(|| panic!("block {index} is missing")));
     }
     server_replication.abort();
+    // Until it has been dropped, it keeps the core open.
+    let _ = server_replication.await;
     blocks
 }
 

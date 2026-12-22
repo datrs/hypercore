@@ -4,27 +4,20 @@ use crate::{HypercoreError, crypto::Verifier};
 use hypercore_schema::{Hash, Node};
 
 /// Changeset for a `MerkleTree`. This allows to incrementally change a `MerkleTree` in two steps:
-/// first create the changes to this changeset, get out information from this to put to the oplog,
-/// and the commit the changeset to the tree.
+/// first create the changes to this changeset, store them, and then commit the changeset to the
+/// tree.
 ///
 /// This is called "MerkleTreeBatch" in Javascript, source
 /// [here](https://github.com/holepunchto/hypercore/blob/88a1a2f1ebe6e33102688225516c4e882873f710/lib/merkle-tree.js#L44).
 #[derive(Debug)]
 pub(crate) struct MerkleTreeChangeset {
     pub(crate) length: u64,
-    pub(crate) ancestors: u64,
     pub(crate) byte_length: u64,
-    pub(crate) batch_length: u64,
     pub(crate) fork: u64,
     pub(crate) roots: Vec<Node>,
     pub(crate) nodes: Vec<Node>,
-    pub(crate) hash: Option<Box<[u8]>>,
     pub(crate) signature: Option<Box<[u8]>>,
     pub(crate) upgraded: bool,
-
-    // Safeguarding values
-    pub(crate) original_tree_length: u64,
-    pub(crate) original_tree_fork: u64,
 }
 
 impl MerkleTreeChangeset {
@@ -36,28 +29,24 @@ impl MerkleTreeChangeset {
     ) -> MerkleTreeChangeset {
         Self {
             length,
-            ancestors: length,
             byte_length,
-            batch_length: 0,
             fork,
             roots,
             nodes: vec![],
-            hash: None,
             signature: None,
             upgraded: false,
-            original_tree_length: length,
-            original_tree_fork: fork,
         }
     }
 
-    pub(crate) fn append(&mut self, data: &[u8]) -> usize {
-        let len = data.len();
+    pub(crate) fn append(&mut self, data: &[u8]) {
         let head = self.length * 2;
         let mut iter = flat_tree::Iterator::new(head);
-        let node = Node::new(head, Hash::data(data).as_bytes().to_vec(), len as u64);
+        let node = Node::new(
+            head,
+            Hash::data(data).as_bytes().to_vec(),
+            data.len() as u64,
+        );
         self.append_root(node, &mut iter);
-        self.batch_length += 1;
-        len
     }
 
     pub(crate) fn append_root(&mut self, node: Node, iter: &mut flat_tree::Iterator) {
@@ -95,7 +84,6 @@ impl MerkleTreeChangeset {
     ) -> Result<(), HypercoreError> {
         let hash = self.hash();
         self.signature = Some(verifier.sign(signing_key, &hash, self.length, self.fork)?);
-        self.hash = Some(hash);
         Ok(())
     }
 
@@ -107,7 +95,6 @@ impl MerkleTreeChangeset {
     ) -> Result<(), HypercoreError> {
         let hash = self.hash();
         verifier.verify(signature, &hash, self.length, self.fork)?;
-        self.hash = Some(hash);
         self.signature = Some(signature.into());
         Ok(())
     }

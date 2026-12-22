@@ -14,7 +14,7 @@ use futures::Stream as _;
 
 use crate::{
     Hypercore, HypercoreError,
-    core::inner::{AttachedReplicatorState, HypercoreInner, poll_attached_replicator},
+    core::inner::{AttachedReplicatorState, poll_attached_replicator},
     replication::events,
 };
 
@@ -55,7 +55,7 @@ impl From<RangeFrom<u64>> for DownloadRange {
 #[must_use = "dropping a Download cancels it"]
 #[derive(Debug)]
 pub struct Download {
-    inner: HypercoreInner,
+    core: Hypercore,
     range: Arc<DownloadRange>,
 }
 
@@ -75,7 +75,7 @@ impl Download {
     /// [`Hypercore::attach_replicator`] while it waits.
     pub fn done(&self) -> DownloadDoneFuture {
         DownloadDoneFuture {
-            inner: self.inner.clone(),
+            core: self.core.clone(),
             range: self.range.clone(),
             events: None,
         }
@@ -85,7 +85,7 @@ impl Download {
 /// Future returned by [`Download::done`]. Holds the download open while it waits.
 #[derive(Debug)]
 pub struct DownloadDoneFuture {
-    inner: HypercoreInner,
+    core: Hypercore,
     range: Arc<DownloadRange>,
     events: Option<async_broadcast::Receiver<events::Event>>,
 }
@@ -98,19 +98,23 @@ impl Future for DownloadDoneFuture {
         // Subscribe before checking the bitfield, so a block landing in between still wakes us.
         let events = this
             .events
-            .get_or_insert_with(|| this.inner.event_subscribe());
+            .get_or_insert_with(|| this.core.inner.event_subscribe());
         // Payloads are ignored: the channel drops events under load, so each one only means
         // "look again".
         while let Poll::Ready(Some(_)) = Pin::new(&mut *events).poll_next(cx) {}
 
         if let Some(end_exclusive) = this.range.end_exclusive
-            && this.inner.first_missing_block_at_or_after(this.range.start) >= end_exclusive
+            && this
+                .core
+                .inner
+                .first_missing_block_at_or_after(this.range.start)
+                >= end_exclusive
         {
             return Poll::Ready(Ok(()));
         }
 
         // Its connections closing is no reason to stop: another peer may connect, as for `get`.
-        match poll_attached_replicator(&this.inner.background, cx) {
+        match poll_attached_replicator(&this.core.background, cx) {
             Err(e) => Poll::Ready(Err(e)),
             Ok(
                 AttachedReplicatorState::NoneAttached
@@ -141,7 +145,7 @@ impl Hypercore {
         let range = Arc::new(range.into());
         self.inner.register_download_range(&range);
         Download {
-            inner: self.inner.clone(),
+            core: self.clone(),
             range,
         }
     }

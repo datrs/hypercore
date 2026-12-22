@@ -1,4 +1,7 @@
-const Hypercore = require('hypercore');
+// Usage: node interop.js <step> <directory of the core>
+// A step of tests/js_interop.rs.
+const assert = require('assert');
+const Hypercore = require('hypercore-v11');
 
 // Static test key pair obtained with:
 //
@@ -17,112 +20,63 @@ const testKeyPair = {
         0x91, 0xd6, 0x55, 0xe2, 0x00, 0xc8, 0xd4, 0x3a, 0x32, 0x09, 0x1d, 0x06, 0x4a, 0x33, 0x1e, 0xe3]),
 }
 
-if (process.argv.length !== 4) {
-    console.error("Usage: node interop.js [test step] [test set]")
+const largeBlock = Buffer.alloc(4096 * 3, 'a');
+
+const steps = {
+    // On whichever core is stored, instead of the test key pair's.
+    async appendHelloWorldToStoredCore(core) {
+        await steps.appendHelloWorld(core);
+    },
+
+    async create() {},
+
+    async appendHelloWorld(core) {
+        const { length, byteLength } = await core.append([Buffer.from('Hello'), Buffer.from('World')]);
+        assert.deepEqual([length, byteLength], [2, 10]);
+    },
+
+    async readAndAppend(core) {
+        assert.equal((await core.get(0)).toString(), 'Hello');
+        assert.equal((await core.get(1)).toString(), 'World');
+        await core.append(Buffer.from('first'));
+        await core.append([Buffer.from('second'), Buffer.from('third')]);
+        const { length, byteLength } = await core.append(largeBlock);
+        assert.deepEqual([length, byteLength], [6, 12314]);
+    },
+
+    async appendFive(core) {
+        assert.equal((await core.get(4)).toString(), 'third');
+        assert((await core.get(5)).equals(largeBlock));
+        for (let i = 0; i < 5; i++) await core.append(Buffer.from([i]));
+        assert.deepEqual([core.length, core.byteLength], [11, 12319]);
+    },
+
+    async clear(core) {
+        await core.clear(5);
+        await core.clear(7, 9);
+        await steps.checkCleared(core);
+    },
+
+    async checkCleared(core) {
+        assert.deepEqual([core.length, core.byteLength], [11, 12319]);
+        assert.equal(core.contiguousLength, 5);
+        for (let i = 0; i < 11; i++) {
+            const block = await core.get(i, { wait: false });
+            assert.equal(block === null, [5, 7, 8].includes(i), `block ${i}`);
+        }
+    },
+};
+
+async function main(step, dir) {
+    const core = step === 'appendHelloWorldToStoredCore'
+        ? new Hypercore(dir)
+        : new Hypercore(dir, testKeyPair.publicKey, { keyPair: testKeyPair });
+    await core.ready();
+    await steps[step](core);
+    await core.close();
+}
+
+main(process.argv[2], process.argv[3]).catch((error) => {
+    console.error(error);
     process.exit(1);
-}
-
-if (process.argv[2] === '1') {
-    step1Create(process.argv[3]).then(result => {
-        console.log("step1 ready", result);
-    });
-} else if (process.argv[2] === '2'){
-    step2AppendHelloWorld(process.argv[3]).then(result => {
-        console.log("step2 ready", result);
-    });
-} else if (process.argv[2] === '3'){
-    step3ReadAndAppendUnflushed(process.argv[3]).then(result => {
-        console.log("step3 ready", result);
-    });
-} else if (process.argv[2] === '4'){
-    step4AppendWithFlush(process.argv[3]).then(result => {
-        console.log("step4 ready", result);
-    });
-} else if (process.argv[2] === '5'){
-    step5ClearSome(process.argv[3]).then(result => {
-        console.log("step5 ready", result);
-    });
-} else {
-    console.error(`Invalid test step {}`, process.argv[2]);
-    process.exit(2);
-}
-
-async function step1Create(testSet) {
-    const core = new Hypercore(`work/${testSet}`, testKeyPair.publicKey, {keyPair: testKeyPair});
-    await core.close();
-};
-
-async function step2AppendHelloWorld(testSet) {
-    const core = new Hypercore(`work/${testSet}`, testKeyPair.publicKey, {keyPair: testKeyPair});
-    const result = await core.append([Buffer.from('Hello'), Buffer.from('World')]);
-    assert(result.length, 2);
-    assert(result.byteLength, 10);
-    await core.close();
-};
-
-async function step3ReadAndAppendUnflushed(testSet) {
-    const core = new Hypercore(`work/${testSet}`, testKeyPair.publicKey, {keyPair: testKeyPair});
-    const hello = (await core.get(0)).toString();
-    const world = (await core.get(1)).toString();
-    assert(hello, "Hello");
-    assert(world, "World");
-    let result = await core.append(Buffer.from('first'));
-    assert(result.length, 3);
-    assert(result.byteLength, 15);
-    result = await core.append([Buffer.from('second'), Buffer.from('third')]);
-    assert(result.length, 5);
-    assert(result.byteLength, 26);
-    const multiBlock = Buffer.alloc(4096*3, 'a');
-    result = await core.append(multiBlock);
-    assert(result.length, 6);
-    assert(result.byteLength, 12314);
-    result = await core.append([]);
-    assert(result.length, 6);
-    assert(result.byteLength, 12314);
-    const first = (await core.get(2)).toString();
-    assert(first, "first");
-    const second = (await core.get(3)).toString();
-    assert(second, "second");
-    const third = (await core.get(4)).toString();
-    assert(third, "third");
-    const multiBlockRead = await core.get(5);
-    if (!multiBlockRead.equals(multiBlock)) {
-        throw new Error(`Read buffers don't equal, ${multiBlockRead} but expected ${multiBlock}`);
-    }
-    await core.close();
-};
-
-async function step4AppendWithFlush(testSet) {
-    const core = new Hypercore(`work/${testSet}`, testKeyPair.publicKey, {keyPair: testKeyPair});
-    for (let i=0; i<5; i++) {
-        result = await core.append(Buffer.from([i]));
-        assert(result.length, 6+i+1);
-        assert(result.byteLength, 12314+i+1);
-    }
-}
-
-async function step5ClearSome(testSet) {
-    const core = new Hypercore(`work/${testSet}`, testKeyPair.publicKey, {keyPair: testKeyPair});
-    await core.clear(5);
-    await core.clear(7, 9);
-    let info = await core.info();
-    assert(info.length, 11);
-    assert(info.byteLength, 12319);
-    assert(info.contiguousLength, 5);
-    assert(info.padding, 0);
-
-    let missing = await core.get(5, { wait: false });
-    assert(missing, null);
-    missing = await core.get(7, { wait: false });
-    assert(missing, null);
-    missing = await core.get(8, { wait: false });
-    assert(missing, null);
-    const third = (await core.get(4)).toString();
-    assert(third, "third");
-}
-
-function assert(real, expected) {
-    if (real != expected)  {
-        throw new Error(`Got ${real} but expected ${expected}`);
-    }
-}
+});

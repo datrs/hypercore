@@ -4,8 +4,8 @@
 
 Hypercore is a secure, distributed append-only log. This crate is a limited Rust
 port of the original Javascript
-[holepunchto/hypercore](https://github.com/holepunchto/hypercore). The goal is to
-maintain binary compatibility with the LTS version with regards to disk storage.
+[holepunchto/hypercore](https://github.com/holepunchto/hypercore). It stores
+cores as JavaScript hypercore 11 does, so either can open what the other wrote.
 
 See [hypercore-protocol-rs](https://github.com/datrs/hypercore-protocol-rs) for the
 corresponding wire protocol implementation.
@@ -15,15 +15,14 @@ corresponding wire protocol implementation.
 
 ## Features
 
-- [x] Create [in-memory](https://github.com/datrs/random-access-memory) and [disk](https://github.com/datrs/random-access-disk) hypercores
+- [x] Create in-memory and disk hypercores
 - [x] Append to hypercore either a single entry or a batch of entries
 - [x] Get entries from hypercore
-- [x] Clear range from hypercore, with optional support for sparse files
+- [x] Clear range from hypercore
 - [x] Support basic replication by creating proofs in a source hypercore and verifying and applying them to a destination hypercore
 - [x] ~~Support `tokio` or `async-std` runtimes~~ `async-std` support dropped `tokio` used unconditionally
 - [x] Support WASM for in-memory storage
 - [x] Test Javascript interoperability for supported features
-- [x] Add optional read cache
 - [ ] Support the new [manifest](https://github.com/holepunchto/hypercore/blob/main/lib/manifest.js) in the wire protocol to remain compatible with upcoming v11
 - [ ] Finalize documentation and release v1.0.0
 
@@ -66,10 +65,10 @@ This crate uses ``#![forbid(unsafe_code)]`` to ensure everythong is implemented 
 
 ## Development
 
-To test interoperability with Javascript, enable the `js_interop_tests` feature:
+Run the tests, some of which run the JavaScript hypercore and need Node.js and npm:
 
 ```bash
-cargo test --features js_interop_tests
+cargo test
 ```
 
 Run benches with:

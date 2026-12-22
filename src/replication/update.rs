@@ -84,14 +84,13 @@ impl std::fmt::Debug for UpdateFuture {
 }
 
 impl UpdateFuture {
-    pub(crate) fn new(inner: HypercoreInner, opts: UpdateOptions) -> Self {
-        let background = inner.background.clone();
+    pub(crate) fn new(core: &Hypercore, opts: UpdateOptions) -> Self {
         Self {
-            inner,
+            inner: core.inner.clone(),
             opts,
             snapshot: None,
             events: None,
-            background,
+            background: core.background.clone(),
             sleep: None,
         }
     }
@@ -246,7 +245,7 @@ impl Hypercore {
     /// }).await?;
     /// ```
     pub fn update(&self, opts: UpdateOptions) -> UpdateFuture {
-        UpdateFuture::new(self.inner.clone(), opts)
+        UpdateFuture::new(self, opts)
     }
 
     /// The number of peers currently replicating this core.
