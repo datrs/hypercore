@@ -1,24 +1,21 @@
 use compact_encoding::{
     EncodingError, FixedWidthEncoding, FixedWidthU64, as_array, map_decode, to_encoded_bytes,
 };
-use ed25519_dalek::Signature;
 use futures::future::Either;
 use intmap::IntMap;
 #[cfg(feature = "cache")]
 use moka::sync::Cache;
-use std::{
-    convert::TryFrom,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[cfg(feature = "cache")]
 use crate::common::cache::CacheOptions;
 use crate::{
-    Store, VerifyingKey,
+    Store,
     common::{HypercoreError, NodeByteRange, StoreInfo, StoreInfoInstruction, ValuelessProof},
+    crypto::Verifier,
     oplog::HeaderTree,
 };
 use hypercore_schema::{
@@ -36,7 +33,7 @@ pub(crate) struct MerkleTree {
     pub(crate) length: u64,
     pub(crate) byte_length: u64,
     pub(crate) fork: u64,
-    pub(crate) signature: Option<Signature>,
+    pub(crate) signature: Option<Box<[u8]>>,
     unflushed: IntMap<u64, Node>,
     /// Nodes already handed to storage by [`MerkleTree::flush`], kept until their write has
     /// landed. Without these, a lookup between `flush` and the end of its write finds the
@@ -49,6 +46,11 @@ pub(crate) struct MerkleTree {
 }
 
 const NODE_SIZE: u64 = 40;
+
+/// The most blocks a core can have. JS hypercore counts them with doubles, which are exact up to
+/// 2^53, so no core from JS is longer. A length a peer sends is checked against it before any
+/// arithmetic, as flat-tree indices are twice a length and its iterator sums them unchecked.
+const MAX_CORE_LENGTH: u64 = 1 << 53;
 
 /// The nodes of one [`MerkleTree::flush`], readable until `written` is set.
 #[derive(Debug)]
@@ -118,17 +120,8 @@ impl MerkleTree {
                 if length > 0 {
                     length /= 2;
                 }
-                let signature: Option<Signature> = if !header_tree.signature.is_empty() {
-                    Some(
-                        Signature::try_from(&*header_tree.signature).map_err(|_err| {
-                            HypercoreError::InvalidSignature {
-                                context: "Could not parse signature".to_string(),
-                            }
-                        })?,
-                    )
-                } else {
-                    None
-                };
+                let signature =
+                    (!header_tree.signature.is_empty()).then(|| header_tree.signature.clone());
 
                 Ok(Either::Right(Self {
                     #[cfg(feature = "cache")]
@@ -379,7 +372,7 @@ impl MerkleTree {
         let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
         let mut instructions: Vec<StoreInfoInstruction> = Vec::new();
         let fork = self.fork;
-        let signature = self.signature;
+        let signature = self.signature.as_deref();
         let head = 2 * self.length;
         let (from, to) = if let Some(upgrade) = upgrade.as_ref() {
             let from = upgrade.start * 2;
@@ -515,10 +508,8 @@ impl MerkleTree {
                     length: upgrade.length,
                     nodes: p.upgrade.expect("nodes need to be set"),
                     additional_nodes: p.additional_upgrade.unwrap_or_default(),
-                    signature: signature
-                        .expect("signature needs to be set")
-                        .to_bytes()
-                        .to_vec(),
+                    // A core holding only its prologue has none, and JS sends it as empty too.
+                    signature: signature.map(<[u8]>::to_vec).unwrap_or_default(),
                 })
             } else {
                 None
@@ -540,7 +531,7 @@ impl MerkleTree {
     pub(crate) fn verify_proof(
         &self,
         proof: &Proof,
-        public_key: &VerifyingKey,
+        verifier: Option<&Verifier>,
         infos: Option<&[StoreInfo]>,
     ) -> Result<Either<Box<[StoreInfoInstruction]>, MerkleTreeChangeset>, HypercoreError> {
         let nodes: IntMap<u64, Option<Node>> = self.infos_to_nodes(infos)?;
@@ -558,7 +549,7 @@ impl MerkleTree {
                 proof.fork,
                 upgrade,
                 unverified_block_root_node.as_ref(),
-                public_key,
+                verifier,
                 &mut changeset,
             )?
         {
@@ -1434,9 +1425,33 @@ fn verify_upgrade(
     fork: u64,
     upgrade: &DataUpgrade,
     block_root: Option<&Node>,
-    public_key: &VerifyingKey,
+    verifier: Option<&Verifier>,
     changeset: &mut MerkleTreeChangeset,
 ) -> Result<bool, HypercoreError> {
+    let end = upgrade
+        .start
+        .checked_add(upgrade.length)
+        .filter(|end| *end <= MAX_CORE_LENGTH)
+        .ok_or_else(|| HypercoreError::InvalidOperation {
+            context: format!(
+                "An upgrade of {} blocks from block {} goes past {MAX_CORE_LENGTH}, the most a \
+                 core can have",
+                upgrade.length, upgrade.start
+            ),
+        })?;
+    let prologue = verifier.and_then(Verifier::prologue);
+    // The prologue's hash says nothing about part of its tree, so a peer must send all of it.
+    if let Some(prologue) = prologue
+        && upgrade.start < prologue.length
+        && (upgrade.start != 0 || upgrade.length < prologue.length)
+    {
+        return Err(HypercoreError::InvalidOperation {
+            context: format!(
+                "An upgrade of blocks {}..{} does not cover the prologue of {}",
+                upgrade.start, end, prologue.length
+            ),
+        });
+    }
     let mut q = if let Some(block_root) = block_root {
         NodeQueue::new(upgrade.nodes.clone(), Some(block_root.clone()))
     } else {
@@ -1444,7 +1459,7 @@ fn verify_upgrade(
     };
     let mut grow: bool = !changeset.roots.is_empty();
     let mut i: usize = 0;
-    let to: u64 = 2 * (upgrade.start + upgrade.length);
+    let to: u64 = 2 * end;
     let mut iter = flat_tree::Iterator::new(0);
     while iter.full_root(to) {
         if i < changeset.roots.len() && changeset.roots[i].index == iter.index() {
@@ -1466,6 +1481,15 @@ fn verify_upgrade(
         }
         changeset.append_root(q.shift(iter.index())?, &mut iter);
         iter.next_tree();
+    }
+    // Before additional nodes take the tree past the prologue, where only its signature is checked.
+    if let Some(prologue) = prologue
+        && changeset.length == prologue.length
+        && *changeset.hash() != prologue.hash
+    {
+        return Err(HypercoreError::InvalidChecksum {
+            context: "The upgrade does not hash to the core's prologue".to_string(),
+        });
     }
     let extra = &upgrade.additional_nodes;
 
@@ -1492,7 +1516,10 @@ fn verify_upgrade(
         iter.sibling();
     }
     changeset.fork = fork;
-    changeset.verify_and_set_signature(&upgrade.signature, public_key)?;
+    let verifier = verifier.ok_or_else(|| HypercoreError::InvalidOperation {
+        context: "Can not verify an upgrade without the core's manifest".to_string(),
+    })?;
+    changeset.verify_and_set_signature(&upgrade.signature, verifier)?;
     Ok(q.extra.is_none())
 }
 
@@ -1651,7 +1678,52 @@ impl NodeQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::generate_signing_key;
+    use crate::crypto::{Manifest, generate_signing_key};
+
+    /// An upgrade from a peer, with no nodes or signature, of `length` blocks from `start`.
+    fn upgrade_of(start: u64, length: u64) -> DataUpgrade {
+        DataUpgrade {
+            start,
+            length,
+            nodes: vec![],
+            additional_nodes: vec![],
+            signature: vec![],
+        }
+    }
+
+    /// A peer's upgrade past the most a core can have is refused before its start and length are
+    /// added, doubled or given to flat-tree, each of which used to overflow: a panic in debug
+    /// builds, and a wrong tree index in release builds, all before the signature is checked.
+    #[test]
+    fn an_upgrade_past_the_most_a_core_can_have_is_refused_without_overflowing() {
+        let tree = tree_with_committed_blocks(0);
+        let over_the_ceiling = [
+            (0, u64::MAX),            // the sum overflows
+            (u64::MAX, 1),            // the sum overflows
+            (0, 1 << 63),             // the sum fits, doubling it overflows
+            (0, (1 << 63) - 1),       // doubling fits, flat-tree's iterator overflows
+            (1, MAX_CORE_LENGTH),     // one past the ceiling
+            (0, MAX_CORE_LENGTH + 1), // one past the ceiling
+        ];
+        for (start, length) in over_the_ceiling {
+            let upgrade = upgrade_of(start, length);
+            let mut changeset = tree.changeset();
+            let result = verify_upgrade(0, &upgrade, None, None, &mut changeset);
+            let Err(HypercoreError::InvalidOperation { context }) = result else {
+                panic!("{start} + {length}: expected the ceiling's error, got {result:?}");
+            };
+            assert!(context.contains("the most a core can have"), "{context}");
+        }
+
+        // Up to the ceiling, it is refused for what it lacks, not for its length.
+        let upgrade = upgrade_of(0, MAX_CORE_LENGTH);
+        let result = verify_upgrade(0, &upgrade, None, None, &mut tree.changeset());
+        let error = result.expect_err("an upgrade with no nodes is not valid");
+        assert!(
+            !error.to_string().contains("the most a core can have"),
+            "{error}"
+        );
+    }
 
     /// A tree of `block_count` one-byte blocks, all committed but none flushed.
     fn tree_with_committed_blocks(block_count: u8) -> MerkleTree {
@@ -1669,7 +1741,10 @@ mod tests {
         for block in 0..block_count {
             changeset.append(&[block]);
         }
-        changeset.hash_and_sign(&generate_signing_key());
+        let signing_key = generate_signing_key();
+        let public_key = signing_key.verifying_key().to_bytes();
+        let verifier = Verifier::new(&public_key, &Manifest::compat_signer(public_key)).unwrap();
+        changeset.hash_and_sign(&verifier, &signing_key).unwrap();
         tree.commit(changeset).unwrap();
         tree
     }

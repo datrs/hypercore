@@ -11,12 +11,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+* `Hypercore::peer_block_counts`: how many blocks of a range each peer has, to show how far each is
+  with a download.
+* Hypercore 11 manifests, public: `Manifest`, `ManifestSigner`, `Prologue` and
+  `DEFAULT_NAMESPACE`. `Manifest` encodes and decodes every manifest version JS hypercore 11 does
+  (0, 1 and 2, with multiple signers, `allow_patch`, `prologue`, `linked` and `user_data`), and
+  `Manifest::hash` is JS's `manifestHash`, the key of a non-compat core. `Manifest::default_signer`
+  is the version 1 manifest JS hypercore 11 and corestore 7 give a core with one signer. A
+  manifest its version cannot encode is an error, where JS would silently drop the fields. Checked
+  against JS hypercore 11.42.0 in `tests/js_manifest.rs`.
+* `HypercoreBuilder::manifest` makes a core whose key is its manifest's hash, as JS hypercore 11
+  and corestore 7 do by default. It signs and verifies as JS does, checked byte for byte against
+  JS hypercore 11.42.0. Given a manifest and no key pair, the core is a read-only replica. One
+  signer, a prologue, or both: multiple signers, `allow_patch` and version 0 manifests are errors.
+  Without a manifest, cores are compat as before.
+* Prologues, as in JS hypercore 11: a core's first blocks verified by their tree hash in the
+  manifest, without a signature. A manifest with a prologue and no signer makes a core no one can
+  change, whose key follows from its contents alone. `Hypercore::copy_prologue` (JS
+  `core.copyPrologue`) gives such a core its blocks from another core, and `Hypercore::tree_hash`
+  (JS `core.treeHash()`) gives the hash a prologue names. Replicates both ways with JS hypercore
+  11.42.0, with and without a signer after the prologue (`tests/js_replication.rs`). A core
+  holding only its prologue serves an empty signature, as JS does.
+* `HypercoreBuilder::key` makes a read-only replica from a core's key alone, whichever kind of core
+  it is, like JS `new Hypercore(storage, key)`. Peers exchange manifests as JS hypercore 11 does:
+  the replica asks for the manifest along with its first upgrade, checks it against the key, and
+  stores it before anything verified with it. Checked live against JS hypercore 11.42.0 in both
+  directions (`tests/js_replication.rs`).
+* `Hypercore::manifest`, JS `core.manifest`. `None` until a replica made from a key learns it.
+* `Hypercore::key` and `Hypercore::discovery_key`, JS `core.key` and `core.discoveryKey`. The key
+  is what identifies a core, and replication now opens channels with it rather than with
+  `key_pair().public`. The two are equal for the compat cores made today, but not for a core
+  whose key is its manifest hash.
+
 ### Changed
+
+* **Breaking:** `Hypercore::key_pair` returns an `Option`: a replica made from a key has none. Use
+  `Hypercore::key` to identify a core.
+* An oplog header too large for its 4096 byte slot, which takes a very large manifest, is an error
+  instead of overwriting what follows it.
+* `Manifest` and its parts are now defined in `hypercore_schema` and re-exported here.
+* **Breaking:** `hypercore_schema` bumped to 0.4 and `hypercore-protocol` to 0.10.
 
 ### Removed
 
+* The public `encoding` module. It held only the manifest's `CompactEncoding` impls, which now
+  live with `Manifest`.
+
 ### Fixed
 
+* A peer could crash a debug build, or send a release build's verification off with a wrong tree
+  index, by sending an upgrade proof whose start and length overflow when added or doubled. This was
+  checked before its signature, so any peer could. Such upgrades are now refused: a core can have at
+  most 2^53 blocks, as in JS.
+* `Hypercore::copy_prologue` failed on a core without a signer when the source was longer than the
+  prologue, as it copied proof nodes for the source's later blocks too.
 * Opening a core with more than 32,768 blocks panicked. Its data was not harmed, and it opens now.
 * After opening a core with more than 8,192 blocks, `Hypercore::has` could return `true` for blocks it
   does not have, from block 40,960 on, so they were not downloaded.

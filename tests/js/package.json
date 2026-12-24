@@ -5,6 +5,7 @@
         "step": "node interop.js"
     },
     "dependencies": {
-        "hypercore": "10.31.12"
+        "hypercore": "10.31.12",
+        "hypercore-v11": "npm:hypercore@11.42.0"
     }
 }

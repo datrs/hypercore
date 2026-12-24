@@ -9,7 +9,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -38,7 +38,7 @@ use hypercore_schema::{RequestBlock, RequestSeek, RequestUpgrade};
 
 pub use download::{Download, DownloadDoneFuture, DownloadRange};
 pub use events::Event;
-pub use update::{UpdateFuture, UpdateOptions};
+pub use update::{PeerBlockCount, UpdateFuture, UpdateOptions};
 
 use async_broadcast::Receiver;
 
@@ -47,7 +47,7 @@ pub trait CoreInfo {
     /// Get core info (see: [`crate::Hypercore::info`]
     fn info(&self) -> impl Future<Output = Info> + Send;
     /// Get the key_pair (see: [`crate::Hypercore::key_pair`]
-    fn key_pair(&self) -> impl Future<Output = PartialKeypair> + Send;
+    fn key_pair(&self) -> impl Future<Output = Option<PartialKeypair>> + Send;
 }
 
 /// Error for ReplicationMethods trait
@@ -146,6 +146,7 @@ fn block_index_of_request_id(request_id: u64) -> Option<u64> {
 
 /// Which blocks a remote peer says it has. Stored as a set of ranges, because peers announce
 /// what they have as contiguous runs, so this stays small even for long cores.
+#[derive(Debug)]
 struct RemoteBitfield(RangeSetBlaze<u64>);
 
 impl RemoteBitfield {
@@ -163,6 +164,17 @@ impl RemoteBitfield {
             .ranges()
             .find(|range| *range.end() >= index)
             .map(|range| (*range.start()).max(index))
+    }
+
+    fn count_in(&self, blocks: &std::ops::Range<u64>) -> u64 {
+        self.0
+            .ranges()
+            .map(|run| {
+                let start = blocks.start.max(*run.start());
+                let end = blocks.end.min(run.end().saturating_add(1));
+                end.saturating_sub(start)
+            })
+            .sum()
     }
 
     fn set_range(&mut self, start: u64, length: u64, value: bool) {
@@ -215,6 +227,7 @@ pub(crate) struct PeerSyncState {
     length_acked: AtomicU64,
     /// An upgrade [`Request`] is on the wire and its [`Data`] has not been applied yet.
     upgrade_inflight: AtomicBool,
+    remote_bitfield: Mutex<RemoteBitfield>,
 }
 
 impl Default for PeerSyncState {
@@ -228,6 +241,7 @@ impl Default for PeerSyncState {
             remote_can_upgrade: AtomicBool::default(),
             length_acked: AtomicU64::default(),
             upgrade_inflight: AtomicBool::default(),
+            remote_bitfield: Mutex::new(RemoteBitfield::new()),
         }
     }
 }
@@ -241,15 +255,20 @@ impl PeerSyncState {
         length_acked / set_length_acked: u64,
         upgrade_inflight / set_upgrade_inflight: bool,
     }
+
+    fn remote_bitfield(&self) -> MutexGuard<'_, RemoteBitfield> {
+        self.remote_bitfield.lock().unwrap()
+    }
 }
 
 // ── PeerState ──────────────────────────────────────────────────────────────────
 
 struct PeerState {
     can_upgrade: bool,
-    remote_bitfield: RemoteBitfield,
     remote_uploading: bool,
     remote_downloading: bool,
+    /// The peer can send us the core's manifest.
+    remote_has_manifest: bool,
     /// The subset of this state the core can observe. See [`PeerSyncState`].
     shared: Arc<PeerSyncState>,
 }
@@ -258,9 +277,9 @@ impl Default for PeerState {
     fn default() -> Self {
         Self {
             can_upgrade: true,
-            remote_bitfield: RemoteBitfield::new(),
             remote_uploading: true,
             remote_downloading: true,
+            remote_has_manifest: false,
             shared: Arc::new(PeerSyncState::default()),
         }
     }
@@ -287,6 +306,7 @@ struct ChannelState {
     pending_create_proof: Option<CreateProofFuture>,
     pending_create_proof_id: u64,
     pending_create_proof_fork: u64,
+    pending_create_proof_wants_manifest: bool,
 
     // Incoming Data → verify_and_apply_proof
     pending_verify_apply: Option<VerifyAndApplyProofFuture>,
@@ -320,6 +340,14 @@ struct ChannelState {
     core_events: async_broadcast::Receiver<events::Event>,
 }
 
+fn asks_only_for_manifest(request: &Request) -> bool {
+    request.manifest
+        && request.block.is_none()
+        && request.hash.is_none()
+        && request.seek.is_none()
+        && request.upgrade.is_none()
+}
+
 impl ChannelState {
     /// Registers this peer with `inner`, so that [`crate::Hypercore::update`] can see its
     /// advertised length. The registry holds a `Weak`, so dropping this `ChannelState` is
@@ -340,6 +368,7 @@ impl ChannelState {
             pending_create_proof: None,
             pending_create_proof_id: 0,
             pending_create_proof_fork: 0,
+            pending_create_proof_wants_manifest: false,
             pending_verify_apply: None,
             block_being_applied: None,
             pending_data_has_upgrade: false,
@@ -411,7 +440,7 @@ impl ChannelState {
             match Pin::new(fut).poll(cx) {
                 Poll::Ready(Ok(nodes)) => {
                     self.pending_missing_nodes = None;
-                    if !self.state.remote_bitfield.get(index)
+                    if !self.state.shared.remote_bitfield().get(index)
                         || self.state.shared.remote_length() <= index
                     {
                         self.release_block_request(index, inner);
@@ -456,6 +485,7 @@ impl ChannelState {
         {
             self.pending_create_proof_id = request.id;
             self.pending_create_proof_fork = request.fork;
+            self.pending_create_proof_wants_manifest = request.manifest;
             self.pending_create_proof = Some(inner.create_proof(
                 request.block,
                 request.hash,
@@ -472,6 +502,11 @@ impl ChannelState {
                     if !self.incoming_requests.is_empty() {
                         cx.waker().wake_by_ref();
                     }
+                    let manifest = if self.pending_create_proof_wants_manifest {
+                        inner.manifest_needed_by_peers().map(Box::new)
+                    } else {
+                        None
+                    };
                     let reply = match maybe_proof {
                         Some(proof) => Message::Data(Data {
                             request: req_id,
@@ -480,6 +515,7 @@ impl ChannelState {
                             block: proof.block,
                             seek: proof.seek,
                             upgrade: proof.upgrade,
+                            manifest,
                         }),
                         // We can't serve it (say, a block we no longer have). Say so, as JS
                         // does, so the peer asks someone else instead of waiting on us.
@@ -560,6 +596,9 @@ impl ChannelState {
     fn on_message(&mut self, message: Message, inner: &HypercoreInner) {
         match message {
             Message::Synchronize(msg) => self.on_synchronize(&msg, inner),
+            Message::Request(request) if asks_only_for_manifest(&request) => {
+                self.send_manifest(&request, inner)
+            }
             Message::Request(request) => {
                 if self.pending_create_proof.is_some() {
                     trace!(
@@ -585,11 +624,52 @@ impl ChannelState {
                 length,
                 drop,
             }) => {
-                self.state.remote_bitfield.set_range(start, length, !drop);
+                self.state
+                    .shared
+                    .remote_bitfield()
+                    .set_range(start, length, !drop);
             }
             Message::NoData(NoData { request }) => self.on_no_data(request, inner),
             _ => {}
         }
+    }
+
+    /// Answer a request for nothing but our manifest. There is nothing to prove, and an empty core,
+    /// which JS hypercore 11 asks for its manifest like this, can't make a proof.
+    fn send_manifest(&mut self, request: &Request, inner: &HypercoreInner) {
+        let reply = match inner.manifest_needed_by_peers() {
+            Some(manifest) => Message::Data(Data {
+                request: request.id,
+                fork: inner.info().fork,
+                block: None,
+                hash: None,
+                seek: None,
+                upgrade: None,
+                manifest: Some(Box::new(manifest)),
+            }),
+            None => Message::NoData(NoData {
+                request: request.id,
+            }),
+        };
+        self.outgoing.push_back(vec![reply]);
+    }
+
+    /// Tells the peer about our core, and that we believe its length is `remote_length`.
+    fn synchronize_message(
+        &self,
+        inner: &HypercoreInner,
+        info: &crate::Info,
+        remote_length: u64,
+    ) -> Message {
+        Message::Synchronize(Synchronize {
+            fork: info.fork,
+            length: info.length,
+            remote_length,
+            can_upgrade: self.state.can_upgrade,
+            uploading: true,
+            downloading: true,
+            has_manifest: inner.manifest_needed_by_peers().is_some(),
+        })
     }
 
     fn on_synchronize(&mut self, msg: &Synchronize, inner: &HypercoreInner) {
@@ -617,20 +697,14 @@ impl ChannelState {
         shared.set_length_acked(if same_fork { msg.remote_length } else { 0 });
         self.state.remote_uploading = msg.uploading;
         self.state.remote_downloading = msg.downloading;
+        self.state.remote_has_manifest = msg.has_manifest;
 
         // Like JS `onsync`'s `signalUpgrade`, also answer when we are ahead: the peer only
         // requests an upgrade once we have acked its length, and every Synchronize we sent
         // before this one carried our older view of it.
         if first_sync || (same_fork && info.length > msg.length) {
-            self.outgoing
-                .push_back(vec![Message::Synchronize(Synchronize {
-                    fork: info.fork,
-                    length: info.length,
-                    remote_length: self.state.shared.remote_length(),
-                    can_upgrade: self.state.can_upgrade,
-                    uploading: true,
-                    downloading: true,
-                })]);
+            let reply = self.synchronize_message(inner, &info, self.state.shared.remote_length());
+            self.outgoing.push_back(vec![reply]);
         }
 
         self.maybe_request_upgrade(inner);
@@ -782,7 +856,12 @@ impl ChannelState {
                 if missing >= end {
                     break;
                 }
-                let Some(peer_has) = self.state.remote_bitfield.first_at_or_after(missing) else {
+                let Some(peer_has) = self
+                    .state
+                    .shared
+                    .remote_bitfield()
+                    .first_at_or_after(missing)
+                else {
                     break;
                 };
                 if peer_has != missing {
@@ -849,7 +928,9 @@ impl ChannelState {
                 start: info.length,
                 length: remote_length - info.length,
             }),
-            manifest: false,
+            // Without it we could not verify the upgrade. A peer that does not offer one has a
+            // compat core, which needs none.
+            manifest: self.state.remote_has_manifest && inner.manifest().is_none(),
             priority: 42, // TODO
         })]);
         true
@@ -863,14 +944,7 @@ impl ChannelState {
         } else {
             0
         };
-        let mut messages = vec![Message::Synchronize(Synchronize {
-            fork: info.fork,
-            length: info.length,
-            remote_length,
-            can_upgrade: self.state.can_upgrade,
-            uploading: true,
-            downloading: true,
-        })];
+        let mut messages = vec![self.synchronize_message(inner, &info, remote_length)];
         // Every run of blocks we hold, not just the contiguous prefix: a reader that has
         // streamed part of a feed can serve those blocks to peers that connect later. (JS
         // sends the prefix and answers `Want` with bitfield pages; Rust handles neither
@@ -895,7 +969,7 @@ impl ChannelState {
         match event {
             events::Event::Get(evt) => {
                 if self.state.shared.remote_length() > evt.index
-                    && self.state.remote_bitfield.get(evt.index)
+                    && self.state.shared.remote_bitfield().get(evt.index)
                 {
                     self.pending_request_indices.push_back(evt.index);
                 }
@@ -922,15 +996,9 @@ impl ChannelState {
                     peer_length = self.state.shared.remote_length(),
                     "send Synchronize (data upgrade)"
                 );
-                self.outgoing
-                    .push_back(vec![Message::Synchronize(Synchronize {
-                        fork: info.fork,
-                        length: info.length,
-                        remote_length: self.state.shared.remote_length(),
-                        downloading: true,
-                        uploading: true,
-                        can_upgrade: self.state.can_upgrade,
-                    })]);
+                let message =
+                    self.synchronize_message(inner, &info, self.state.shared.remote_length());
+                self.outgoing.push_back(vec![message]);
             }
             // Pure wake-ups. `Upgrade` is handled by the `maybe_request_upgrade` re-check that
             // runs every poll, `DownloadRequested` by the download-range scan that runs every
@@ -951,7 +1019,7 @@ struct ConnectionReplicator {
     inner: HypercoreInner,
     protocol: Protocol,
     discovery_key: [u8; 32],
-    public_key: [u8; 32],
+    key: [u8; 32],
     pending_open: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
     channel_state: Option<ChannelState>,
 }
@@ -959,13 +1027,13 @@ struct ConnectionReplicator {
 impl ConnectionReplicator {
     fn new(inner: HypercoreInner, stream: impl CipherTrait + 'static) -> Self {
         let protocol = Protocol::new(Box::new(stream));
-        let public_key = inner.key_pair().public.to_bytes();
-        let discovery_key = discovery_key(&public_key);
+        let key = inner.key();
+        let discovery_key = discovery_key(&key);
         Self {
             inner,
             protocol,
             discovery_key,
-            public_key,
+            key,
             pending_open: None,
             channel_state: None,
         }
@@ -1005,12 +1073,12 @@ impl ConnectionReplicator {
         match event {
             hypercore_protocol::Event::Handshake(_) => {
                 if self.protocol.is_initiator() {
-                    self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
+                    self.pending_open = Some(Box::pin(self.protocol.open(self.key)));
                 }
             }
             hypercore_protocol::Event::DiscoveryKey(dkey) => {
                 if self.discovery_key == dkey {
-                    self.pending_open = Some(Box::pin(self.protocol.open(self.public_key)));
+                    self.pending_open = Some(Box::pin(self.protocol.open(self.key)));
                 } else {
                     warn!("Got discovery key for different core: {dkey:?}");
                 }

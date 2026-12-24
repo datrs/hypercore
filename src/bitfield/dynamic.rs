@@ -15,7 +15,6 @@ const DYNAMIC_BITFIELD_PAGE_SIZE: usize = 32768;
 #[derive(Debug)]
 pub(crate) struct DynamicBitfield {
     pages: intmap::IntMap<u64, RefCell<FixedBitfield>>,
-    biggest_page_index: u64,
     unflushed: Vec<u64>,
 }
 
@@ -36,18 +35,15 @@ impl DynamicBitfield {
                 }
                 let data = info.data.expect("Did not receive bitfield store content");
                 let mut pages = intmap::IntMap::new();
-                let mut biggest_page_index = 0;
                 for (page_index, page) in data.chunks(FIXED_BITFIELD_BYTES_LENGTH).enumerate() {
-                    biggest_page_index = page_index as u64;
                     pages.insert(
-                        biggest_page_index,
+                        page_index as u64,
                         RefCell::new(FixedBitfield::from_bytes(page)),
                     );
                 }
                 Either::Right(Self {
                     pages,
                     unflushed: vec![],
-                    biggest_page_index,
                 })
             }
         }
@@ -90,9 +86,6 @@ impl DynamicBitfield {
         if !self.pages.contains_key(i) {
             if value {
                 self.pages.insert(i, RefCell::new(FixedBitfield::new()));
-                if i > self.biggest_page_index {
-                    self.biggest_page_index = i;
-                }
             } else {
                 // The page does not exist, but when setting false, that doesn't matter
                 return false;
@@ -125,9 +118,6 @@ impl DynamicBitfield {
         while length > 0 {
             if !self.pages.contains_key(i) {
                 self.pages.insert(i, RefCell::new(FixedBitfield::new()));
-                if i > self.biggest_page_index {
-                    self.biggest_page_index = i;
-                }
             }
             let mut p = self.pages.get_mut(i).unwrap().borrow_mut();
 
@@ -152,105 +142,80 @@ impl DynamicBitfield {
         }
     }
 
-    /// Finds the first index of the value after given position. Returns None if not found.
-    pub(crate) fn index_of(&self, value: bool, position: u64) -> Option<u64> {
+    /// The first set bit at or after `position`, if there is one.
+    pub(crate) fn first_set_at_or_after(&self, position: u64) -> Option<u64> {
         let first_index = position & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
         let first_page = (position - first_index) / (DYNAMIC_BITFIELD_PAGE_SIZE as u64);
 
-        if value {
-            // For finding the first positive value, we only care about pages that are set,
-            // not pages that don't exist, as they can't possibly contain the value.
+        // We only care about pages that exist, as missing ones have no set bits.
 
-            // To keep the common case fast, first try the same page as the position
-            if let Some(p) = self.pages.get(first_page)
-                && let Some(index) = p.borrow().index_of(value, first_index as u32)
+        // To keep the common case fast, first try the same page as the position
+        if let Some(p) = self.pages.get(first_page)
+            && let Some(index) = p.borrow().index_of(true, first_index as u32)
+        {
+            return Some(first_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
+        };
+
+        // It wasn't found on the first page, now get the keys that are bigger
+        // than the given index and sort them.
+        let mut keys: Vec<u64> = self.pages.keys().filter(|key| *key > first_page).collect();
+        keys.sort();
+        for key in keys {
+            if let Some(p) = self.pages.get(key)
+                && let Some(index) = p.borrow().index_of(true, 0)
             {
-                return Some(first_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
+                return Some(key * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
             };
-
-            // It wasn't found on the first page, now get the keys that are bigger
-            // than the given index and sort them.
-            let mut keys: Vec<u64> = self.pages.keys().filter(|key| *key > first_page).collect();
-            keys.sort();
-            for key in keys {
-                if let Some(p) = self.pages.get(key)
-                    && let Some(index) = p.borrow().index_of(value, 0)
-                {
-                    return Some(key * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-                };
-            }
-        } else {
-            // Searching for the false value is easier as it is automatically hit on
-            // a missing page.
-            let mut i = first_page;
-            let mut j = first_index as u32;
-            while i == first_page || i <= self.biggest_page_index {
-                if let Some(p) = self.pages.get(i) {
-                    if let Some(index) = p.borrow().index_of(value, j) {
-                        return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-                    };
-                } else {
-                    return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + j as u64);
-                }
-                i += 1;
-                j = 0; // We start at the beginning of each page
-            }
-            // Every page up to the biggest one is full, and page `i` is past it, so it is
-            // missing and its first bit is unset.
-            return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64);
         }
         None
     }
 
-    /// Finds the last index of the value before given position. Returns None if not found.
-    pub(crate) fn last_index_of(&self, value: bool, position: u64) -> Option<u64> {
+    /// The first unset bit at or after `position`. There always is one, because every bit past
+    /// the last page is unset.
+    pub(crate) fn first_unset_at_or_after(&self, position: u64) -> u64 {
+        let mut index_in_page = position & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
+        let mut page_index = (position - index_in_page) / (DYNAMIC_BITFIELD_PAGE_SIZE as u64);
+
+        while let Some(page) = self.pages.get(page_index) {
+            if let Some(index) = page.borrow().index_of(false, index_in_page as u32) {
+                return page_index * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64;
+            }
+            page_index += 1;
+            index_in_page = 0;
+        }
+        // This page is missing, so all of its bits are unset.
+        page_index * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index_in_page
+    }
+
+    /// The last set bit at or before `position`, if there is one.
+    pub(crate) fn last_set_at_or_before(&self, position: u64) -> Option<u64> {
         let last_index = position & (DYNAMIC_BITFIELD_PAGE_SIZE as u64 - 1);
         let last_page = (position - last_index) / (DYNAMIC_BITFIELD_PAGE_SIZE as u64);
 
-        if value {
-            // For finding the last positive value, we only care about pages that are set,
-            // not pages that don't exist, as they can't possibly contain the value.
+        // We only care about pages that exist, as missing ones have no set bits.
 
-            // To keep the common case fast, first try the same page as the position
-            if let Some(p) = self.pages.get(last_page)
-                && let Some(index) = p.borrow().last_index_of(value, last_index as u32)
+        // To keep the common case fast, first try the same page as the position
+        if let Some(p) = self.pages.get(last_page)
+            && let Some(index) = p.borrow().last_index_of(true, last_index as u32)
+        {
+            return Some(last_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
+        };
+
+        // It wasn't found on the last page, now get the keys that are smaller
+        // than the given index and sort them.
+        let mut keys: Vec<u64> = self.pages.keys().filter(|key| *key < last_page).collect();
+        keys.sort();
+        keys.reverse();
+
+        for key in keys {
+            if let Some(p) = self.pages.get(key)
+                && let Some(index) = p
+                    .borrow()
+                    .last_index_of(true, FIXED_BITFIELD_BITS_LENGTH as u32 - 1)
             {
-                return Some(last_page * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
+                return Some(key * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
             };
-
-            // It wasn't found on the last page, now get the keys that are smaller
-            // than the given index and sort them.
-            let mut keys: Vec<u64> = self.pages.keys().filter(|key| *key < last_page).collect();
-            keys.sort();
-            keys.reverse();
-
-            for key in keys {
-                if let Some(p) = self.pages.get(key)
-                    && let Some(index) = p
-                        .borrow()
-                        .last_index_of(value, FIXED_BITFIELD_BITS_LENGTH as u32 - 1)
-                {
-                    return Some(key * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-                };
-            }
-        } else {
-            // Searching for the false value is easier as it is automatically hit on
-            // a missing page.
-            let mut i = last_page;
-            let mut j = last_index as u32;
-            while i == last_page || i == 0 {
-                if let Some(p) = self.pages.get(i) {
-                    if let Some(index) = p.borrow().last_index_of(value, j) {
-                        return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + index as u64);
-                    };
-                } else {
-                    return Some(i * DYNAMIC_BITFIELD_PAGE_SIZE as u64 + j as u64);
-                }
-                i -= 1;
-                j = FIXED_BITFIELD_BITS_LENGTH as u32 - 1; // We start at end of each page
-            }
         }
-
         None
     }
 }
@@ -281,23 +246,19 @@ mod tests {
     fn bitfield_dynamic_get_and_set() {
         let mut bitfield = get_dynamic_bitfield();
         assert_value_range(&bitfield, 0, 9, false);
-        assert_eq!(bitfield.index_of(true, 0), None);
-        assert_eq!(bitfield.index_of(false, 0), Some(0));
-        assert_eq!(bitfield.last_index_of(true, 9), None);
-        assert_eq!(bitfield.last_index_of(false, 9), Some(9));
-        assert_eq!(bitfield.index_of(true, 10000000), None);
-        assert_eq!(bitfield.index_of(false, 10000000), Some(10000000));
-        assert_eq!(bitfield.last_index_of(true, 10000000), None);
-        assert_eq!(bitfield.last_index_of(false, 10000000), Some(10000000));
+        assert_eq!(bitfield.first_set_at_or_after(0), None);
+        assert_eq!(bitfield.first_unset_at_or_after(0), 0);
+        assert_eq!(bitfield.last_set_at_or_before(9), None);
+        assert_eq!(bitfield.first_set_at_or_after(10000000), None);
+        assert_eq!(bitfield.first_unset_at_or_after(10000000), 10000000);
+        assert_eq!(bitfield.last_set_at_or_before(10000000), None);
 
         bitfield.set(0, true);
         assert!(bitfield.get(0));
-        assert_eq!(bitfield.index_of(true, 0), Some(0));
-        assert_eq!(bitfield.index_of(false, 0), Some(1));
-        assert_eq!(bitfield.last_index_of(true, 9), Some(0));
-        assert_eq!(bitfield.last_index_of(false, 9), Some(9));
-        assert_eq!(bitfield.last_index_of(true, 10000000), Some(0));
-        assert_eq!(bitfield.last_index_of(false, 10000000), Some(10000000));
+        assert_eq!(bitfield.first_set_at_or_after(0), Some(0));
+        assert_eq!(bitfield.first_unset_at_or_after(0), 1);
+        assert_eq!(bitfield.last_set_at_or_before(9), Some(0));
+        assert_eq!(bitfield.last_set_at_or_before(10000000), Some(0));
 
         assert_value_range(&bitfield, 1, 63, false);
         bitfield.set(31, true);
@@ -324,9 +285,9 @@ mod tests {
         assert!(bitfield.get(10000000));
         assert_value_range(&bitfield, 9999990, 10, false);
         assert_value_range(&bitfield, 10000001, 9, false);
-        assert_eq!(bitfield.index_of(false, 32767), Some(32769));
-        assert_eq!(bitfield.index_of(true, 32769), Some(10000000));
-        assert_eq!(bitfield.last_index_of(true, 9999999), Some(32768));
+        assert_eq!(bitfield.first_unset_at_or_after(32767), 32769);
+        assert_eq!(bitfield.first_set_at_or_after(32769), Some(10000000));
+        assert_eq!(bitfield.last_set_at_or_before(9999999), Some(32768));
     }
 
     #[test]
@@ -334,11 +295,11 @@ mod tests {
         let mut bitfield = get_dynamic_bitfield();
         let page_size = DYNAMIC_BITFIELD_PAGE_SIZE as u64;
         bitfield.set_range(0, page_size, true);
-        assert_eq!(bitfield.index_of(false, 0), Some(page_size));
-        assert_eq!(bitfield.index_of(false, page_size - 1), Some(page_size));
+        assert_eq!(bitfield.first_unset_at_or_after(0), page_size);
+        assert_eq!(bitfield.first_unset_at_or_after(page_size - 1), page_size);
 
         bitfield.set_range(page_size, page_size, true);
-        assert_eq!(bitfield.index_of(false, 0), Some(2 * page_size));
+        assert_eq!(bitfield.first_unset_at_or_after(0), 2 * page_size);
     }
 
     #[test]
@@ -381,7 +342,7 @@ mod tests {
         bitfield.set_range(10000000, 50, true);
         assert_value_range(&bitfield, 9999990, 9, false);
         assert_value_range(&bitfield, 10000050, 9, false);
-        assert_eq!(bitfield.index_of(true, 32780), Some(10000000));
+        assert_eq!(bitfield.first_set_at_or_after(32780), Some(10000000));
         bitfield.set_range(0, 32780, false);
         // Manufacture empty pages to test sorting
         bitfield.set(900000, true);
@@ -396,8 +357,8 @@ mod tests {
         bitfield.set(100000, false);
         bitfield.set(700000, true);
         bitfield.set(700000, false);
-        assert_eq!(bitfield.index_of(true, 0), Some(10000000));
-        assert_eq!(bitfield.last_index_of(true, 9999999), None);
+        assert_eq!(bitfield.first_set_at_or_after(0), Some(10000000));
+        assert_eq!(bitfield.last_set_at_or_before(9999999), None);
 
         bitfield.set_range(10000010, 10, false);
         assert_value_range(&bitfield, 10000000, 10, true);
