@@ -57,7 +57,7 @@ async fn assert_implementation_matches_model(ops: Vec<Op>) -> bool {
     let storage = Storage::new_memory()
         .await
         .expect("Memory storage creation should be successful");
-    let mut hypercore = HypercoreBuilder::new(storage)
+    let hypercore = HypercoreBuilder::new(storage)
         .build()
         .await
         .expect("Hypercore creation should be successful");

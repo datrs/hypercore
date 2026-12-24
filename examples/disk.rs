@@ -37,7 +37,7 @@ async fn main() {
     let storage = Storage::new_disk(&dir, overwrite)
         .await
         .expect("Could not open existing disk storage");
-    let mut hypercore = HypercoreBuilder::new(storage)
+    let hypercore = HypercoreBuilder::new(storage)
         .open(true)
         .build()
         .await

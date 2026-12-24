@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+* `Hypercore::clear` and `Hypercore::make_read_only` take `&self` instead of `&mut self`.
+
 ### Removed
 
 ### Fixed

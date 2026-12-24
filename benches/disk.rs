@@ -95,7 +95,7 @@ fn bench_clear_disk(c: &mut Criterion) {
 
 #[allow(clippy::unit_arg)]
 async fn clear_disk(iters: u64) -> Duration {
-    let mut hypercore = create_hypercore("clear").await.unwrap();
+    let hypercore = create_hypercore("clear").await.unwrap();
     let data = Vec::from("hello");
     for _ in 0..iters {
         hypercore.append(&data).await.unwrap();

@@ -996,7 +996,7 @@ async fn wait_for_local_blocks(core: &Hypercore, length: u64, expected: &[u64]) 
 #[tokio::test]
 async fn a_peer_that_cannot_serve_a_block_answers_no_data_and_another_peer_is_asked() {
     let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
-    let mut seeder = make_full_seeder(&writer).await;
+    let seeder = make_full_seeder(&writer).await;
 
     let (seeder_side, reader_side) = connected_pair();
     let seeder_rep = tokio::spawn(seeder.replicate(seeder_side));
@@ -1080,7 +1080,7 @@ async fn block_requests_a_silent_peer_never_answers_time_out_and_go_to_another_p
 #[tokio::test]
 async fn a_peer_with_a_gap_advertises_the_blocks_after_it() {
     let (writer, reader) = make_writer_with_blocks_and_reader(10).await;
-    let mut seeder = make_full_seeder(&writer).await;
+    let seeder = make_full_seeder(&writer).await;
     seeder.clear(5, 6).await.unwrap();
 
     let (seeder_side, reader_side) = connected_pair();
