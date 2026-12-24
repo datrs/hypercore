@@ -276,7 +276,7 @@ impl Hypercore {
     /// Waits for changes already being made, including a block that a replicator is storing. So if
     /// this core is replicating, keep polling its replicator while awaiting this.
     #[instrument(err, skip(self))]
-    pub async fn clear(&mut self, start: u64, end: u64) -> Result<(), HypercoreError> {
+    pub async fn clear(&self, start: u64, end: u64) -> Result<(), HypercoreError> {
         if start >= end {
             // NB: This is what javascript does, so we mimic that here
             return Ok(());
@@ -496,7 +496,7 @@ impl Hypercore {
     /// in scenarios where a hypercore should be made immutable after initial values have
     /// been stored.
     #[instrument(err, skip_all)]
-    pub async fn make_read_only(&mut self) -> Result<bool, HypercoreError> {
+    pub async fn make_read_only(&self) -> Result<bool, HypercoreError> {
         // An append under way would put the secret key back with its header.
         let apply_lock = ininner!(self).apply_lock.clone();
         let _applying = apply_lock.lock().await;

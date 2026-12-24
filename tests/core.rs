@@ -65,7 +65,7 @@ async fn hypercore_make_read_only() -> Result<()> {
     ));
     assert!(write_key_pair.secret.is_some());
     let read_key_pair = {
-        let mut hypercore = open_hypercore(&dir.path().to_string_lossy()).await?;
+        let hypercore = open_hypercore(&dir.path().to_string_lossy()).await?;
         assert_eq!(&hypercore.get(0).await?.unwrap(), b"Hello");
         assert_eq!(&hypercore.get(1).await?.unwrap(), b"World!");
         assert!(hypercore.make_read_only().await?);
@@ -87,7 +87,7 @@ async fn hypercore_make_read_only() -> Result<()> {
 /// straight away, where a plain `get` would wait for a peer to supply them.
 #[tokio::test]
 async fn get_without_waiting_returns_none_for_missing_blocks() -> Result<()> {
-    let mut hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+    let hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
         .build()
         .await?;
     hypercore.append(b"a").await?;
@@ -111,7 +111,7 @@ async fn get_of_missing_block_waits_until_timeout() -> Result<()> {
     use hypercore::HypercoreError;
     use std::time::Duration;
 
-    let mut hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+    let hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
         .build()
         .await?;
     hypercore.append(b"a").await?;
@@ -227,7 +227,7 @@ async fn a_clear_and_an_append_at_the_same_time_queue() -> Result<()> {
             core.append(&[index as u8; 10]).await?;
         }
 
-        let mut clearing_core = core.clone();
+        let clearing_core = core.clone();
         let (cleared, appended) = tokio::join!(clearing_core.clear(1, 2), core.append(b"appended"));
         cleared?;
         appended?;
@@ -287,7 +287,7 @@ async fn a_clear_keeps_a_neighbouring_block_arriving_at_the_same_time() -> Resul
             .await?;
         let arriving = block_proof(2, None).await?;
 
-        let mut clearing_reader = reader.clone();
+        let clearing_reader = reader.clone();
         let (cleared, applied) = tokio::join!(
             clearing_reader.clear(1, 2),
             reader.verify_and_apply_proof(arriving)
@@ -308,7 +308,7 @@ async fn making_a_core_read_only_during_an_append_removes_the_secret_key() -> Re
         let core = create_hypercore(&path).await?;
         core.append(b"first").await?;
 
-        let mut core_made_read_only = core.clone();
+        let core_made_read_only = core.clone();
         let (appended, made_read_only) =
             tokio::join!(core.append(b"second"), core_made_read_only.make_read_only());
         appended?;
@@ -334,7 +334,7 @@ async fn clear_the_only_block_a_reader_holds() -> Result<()> {
         writer.append(&[index as u8; 10]).await?;
     }
     for held in 0..LENGTH {
-        let mut reader = HypercoreBuilder::new(Storage::new_memory().await?)
+        let reader = HypercoreBuilder::new(Storage::new_memory().await?)
             .key_pair(public_key_only(&writer))
             .build()
             .await?;
@@ -376,7 +376,7 @@ async fn a_get_of_a_block_cleared_part_way_does_not_return_zeros() -> Result<()>
     drop(core);
 
     // Opened again, so that the get starts by reading tree nodes from disk.
-    let mut core = open_hypercore(&path).await?;
+    let core = open_hypercore(&path).await?;
     let reader = core.clone();
     let mut get = std::pin::pin!(reader.get_with_options(2, GetOptions::without_waiting()));
     let polled = get.as_mut().poll(&mut Context::from_waker(Waker::noop()));
@@ -394,7 +394,7 @@ async fn contiguous_length_after_clearing_a_block_survives_reopening() -> Result
     for length in 2..8u64 {
         let dir = Builder::new().prefix("contiguous_length").tempdir()?;
         let path = dir.path().to_string_lossy().to_string();
-        let mut core = create_hypercore(&path).await?;
+        let core = create_hypercore(&path).await?;
         for _ in 0..length {
             core.append(b"block").await?;
         }
@@ -415,7 +415,7 @@ async fn which_blocks_are_stored_survives_reopening_a_core_of_many_blocks() -> R
     for length in [10_000, PAGE, 2 * PAGE + 100] {
         let dir = Builder::new().prefix("many_blocks").tempdir()?;
         let path = dir.path().to_string_lossy().to_string();
-        let mut core = create_hypercore(&path).await?;
+        let core = create_hypercore(&path).await?;
         core.append_batch(vec![b"x"; length as usize]).await?;
         core.clear(length - 10, length - 9).await?;
         // Only every fourth change writes the bitfield to its own file.

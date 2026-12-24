@@ -96,7 +96,7 @@ fn bench_clear_memory(c: &mut Criterion) {
 
 #[allow(clippy::unit_arg)]
 async fn clear_memory(iters: u64) -> Duration {
-    let mut hypercore = create_hypercore(1024).await.unwrap();
+    let hypercore = create_hypercore(1024).await.unwrap();
     let data = Vec::from("hello");
     for _ in 0..iters {
         hypercore.append(&data).await.unwrap();

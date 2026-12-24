@@ -114,7 +114,7 @@ async fn step_4_append_with_flush(work_dir: &str) -> Result<()> {
 }
 
 async fn step_5_clear_some(work_dir: &str) -> Result<()> {
-    let mut hypercore = open_hypercore(work_dir).await?;
+    let hypercore = open_hypercore(work_dir).await?;
     hypercore.clear(5, 6).await?;
     hypercore.clear(7, 9).await?;
     let info = hypercore.info();
