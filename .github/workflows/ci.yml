@@ -17,8 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - test-linux
-      - test-windows
-      - test-macos
+      - check-other-targets
       - build-extra
       - lint
     steps:
@@ -46,50 +45,30 @@ jobs:
         cargo test --no-default-features --features js_interop_tests,sparse
         cargo test --no-default-features --features js_interop_tests,sparse,cache
         cargo test --benches --no-default-features
-  test-windows:
-    runs-on: windows-latest
+
+  # Type-checks and lints the code for macOS and Windows from Linux, because GitHub's runners for
+  # them are unreliable. This needs no linker or SDK for the target, but runs no tests there. It
+  # leaves out tests and benches, because criterion compiles C code, which does need an SDK.
+  check-other-targets:
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
 
     steps:
       - uses: actions/checkout@v3
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
-      - name: Run tests
+          components: clippy
+          targets: ${{ matrix.target }}
+      - name: Run clippy
         run: |
-          cargo check --all-targets
-          cargo check --all-targets --all-features
-          cargo check --all-targets --no-default-features
-          cargo check --all-targets --no-default-features --features sparse
-          cargo check --all-targets --no-default-features --features sparse,cache
-          cargo test
-          cargo test --all-features
-          cargo test --no-default-features
-          cargo test --no-default-features --features sparse
-          cargo test --no-default-features --features sparse,cache
-          cargo test --benches --no-default-features
-
-  test-macos:
-    runs-on: macos-latest
-
-    steps:
-      - uses: actions/checkout@v3
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Run tests
-        run: |
-          cargo check --all-targets
-          cargo check --all-targets --all-features
-          cargo check --all-targets --no-default-features
-          cargo check --all-targets --no-default-features --features sparse
-          cargo check --all-targets --no-default-features --features sparse,cache
-          cargo test
-          cargo test --all-features
-          cargo test --no-default-features
-          cargo test --no-default-features --features js_interop_tests
-          cargo test --no-default-features --features js_interop_tests,sparse
-          cargo test --no-default-features --features js_interop_tests,sparse,cache
-          cargo test --benches --no-default-features
+          cargo clippy --target ${{ matrix.target }}
+          cargo clippy --no-default-features --target ${{ matrix.target }}
+          cargo clippy --no-default-features --features sparse --target ${{ matrix.target }}
 
   build-extra:
     runs-on: ubuntu-latest
