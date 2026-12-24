@@ -1,4 +1,4 @@
-use super::fixed::{FIXED_BITFIELD_BITS_LENGTH, FIXED_BITFIELD_LENGTH, FixedBitfield};
+use super::fixed::{FIXED_BITFIELD_BITS_LENGTH, FIXED_BITFIELD_BYTES_LENGTH, FixedBitfield};
 use crate::{
     Store,
     common::{BitfieldUpdate, StoreInfo, StoreInfoInstruction, StoreInfoType},
@@ -35,35 +35,20 @@ impl DynamicBitfield {
                     ));
                 }
                 let data = info.data.expect("Did not receive bitfield store content");
-                let resumed = data.len() >= 4;
+                let mut pages = intmap::IntMap::new();
                 let mut biggest_page_index = 0;
-                if resumed {
-                    let mut pages: intmap::IntMap<u64, RefCell<FixedBitfield>> =
-                        intmap::IntMap::new();
-                    let mut data_index = 0;
-                    while data_index < data.len() {
-                        let parent_index: u64 = (data_index / FIXED_BITFIELD_LENGTH) as u64;
-                        pages.insert(
-                            parent_index,
-                            RefCell::new(FixedBitfield::from_data(data_index, &data)),
-                        );
-                        if parent_index > biggest_page_index {
-                            biggest_page_index = parent_index;
-                        }
-                        data_index += FIXED_BITFIELD_LENGTH;
-                    }
-                    Either::Right(Self {
-                        pages,
-                        unflushed: vec![],
+                for (page_index, page) in data.chunks(FIXED_BITFIELD_BYTES_LENGTH).enumerate() {
+                    biggest_page_index = page_index as u64;
+                    pages.insert(
                         biggest_page_index,
-                    })
-                } else {
-                    Either::Right(Self {
-                        pages: intmap::IntMap::new(),
-                        unflushed: vec![],
-                        biggest_page_index,
-                    })
+                        RefCell::new(FixedBitfield::from_bytes(page)),
+                    );
                 }
+                Either::Right(Self {
+                    pages,
+                    unflushed: vec![],
+                    biggest_page_index,
+                })
             }
         }
     }
