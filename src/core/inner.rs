@@ -809,7 +809,7 @@ impl Future for CreateProofFuture {
                                 inner: this.inner.clone(),
                                 index,
                                 // CreateProofFuture serves local data only; never waits.
-                                options: GetOptions::without_waiting(),
+                                options: GetOptions::offline(),
                                 byte_range_fut: None,
                                 byte_range: None,
                                 block_read_fut: None,
@@ -932,7 +932,7 @@ impl GetFuture {
         cx: &mut Context<'_>,
         inner: std::sync::MutexGuard<'_, HypercoreInnerInner>,
     ) -> Poll<Result<Option<Box<[u8]>>, HypercoreError>> {
-        if !self.options.wait {
+        if self.options.wait == Some(false) {
             return Poll::Ready(Ok(None));
         }
         if self.waiting.is_none() {

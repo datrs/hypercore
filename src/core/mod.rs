@@ -46,9 +46,14 @@ macro_rules! ininner {
 }
 
 /// Hypercore is an append-only log structure.
+///
+/// This is a handle: clones share one core.
 #[derive(Debug, Clone)]
 pub struct Hypercore {
     pub(crate) inner: HypercoreInner,
+    /// Of this handle, not of the core: whether a get that does not set [`GetOptions::wait`] is
+    /// [offline](GetOptions::offline).
+    get_offline_by_default: bool,
 }
 
 /// Response from append, matches that of the Javascript result
@@ -61,7 +66,7 @@ pub struct AppendOutcome {
 }
 
 /// Options for [`Hypercore::get_with_options`], matching Javascript's `core.get(index, opts)`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GetOptions {
     /// Wait for a block that is not stored locally, including one past the verified length
     /// (then we wait for a peer to upgrade us first). This waits even while no peer is
@@ -70,8 +75,9 @@ pub struct GetOptions {
     /// When `false`, a missing block resolves `Ok(None)` at once and nothing is requested from
     /// peers.
     ///
-    /// Defaults to `true`.
-    pub wait: bool,
+    /// `None` (the default) is the default of the handle: to wait, unless it is from
+    /// [`Hypercore::with_get_offline`].
+    pub wait: Option<bool>,
     /// Give up waiting after this long and return [`HypercoreError::Timeout`].
     ///
     /// `None` (the default) waits indefinitely: `wait: true` with no timeout on a block no
@@ -79,29 +85,21 @@ pub struct GetOptions {
     pub timeout: Option<std::time::Duration>,
 }
 
-impl Default for GetOptions {
-    fn default() -> Self {
-        Self {
-            wait: true,
-            timeout: None,
-        }
-    }
-}
-
 impl GetOptions {
     /// Read only what is stored locally: a missing block resolves `Ok(None)` at once.
     /// Javascript's `core.get(index, { wait: false })`.
-    pub fn without_waiting() -> Self {
+    pub fn offline() -> Self {
         Self {
-            wait: false,
+            wait: Some(false),
             timeout: None,
         }
     }
 
-    /// Wait for a missing block, but return [`HypercoreError::Timeout`] after `timeout`.
+    /// Return [`HypercoreError::Timeout`] after waiting `timeout` for a missing block. Whether to
+    /// wait at all is left to the handle, as in Javascript's `core.get(index, { timeout })`.
     pub fn with_timeout(timeout: std::time::Duration) -> Self {
         Self {
-            wait: true,
+            wait: None,
             timeout: Some(timeout),
         }
     }
@@ -131,7 +129,21 @@ impl Hypercore {
     ) -> Result<Hypercore, HypercoreError> {
         Ok(Hypercore {
             inner: HypercoreInner::new(storage, options).await?,
+            get_offline_by_default: false,
         })
+    }
+
+    /// Another handle to this core, whose gets, and those of its clones, read only what is stored
+    /// locally unless [`GetOptions::wait`] says otherwise. For what reads a core without options of
+    /// its own, such as a tree. Javascript's `core.session({ wait: false })`.
+    ///
+    /// Only gets differ. As in Javascript, [`Hypercore::download`] and [`Hypercore::update`] still
+    /// ask peers.
+    pub fn with_get_offline(&self) -> Hypercore {
+        Hypercore {
+            inner: self.inner.clone(),
+            get_offline_by_default: true,
+        }
     }
 
     /// Gets basic info about the Hypercore
@@ -259,8 +271,9 @@ impl Hypercore {
     ///
     /// Same as [`Hypercore::get_with_options`] with the default [`GetOptions`]: a missing
     /// block, including one past the verified length, is waited for indefinitely, even while
-    /// no peer is replicating the core yet. Use [`GetOptions::without_waiting`] to read only
-    /// local data, or [`GetOptions::with_timeout`] to bound the wait.
+    /// no peer is replicating the core yet. Use [`GetOptions::offline`] or
+    /// [`Hypercore::with_get_offline`] to read only local data, or [`GetOptions::with_timeout`] to
+    /// bound the wait.
     #[instrument(err, skip(self))]
     pub async fn get(&self, index: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
         self.get_with_options(index, GetOptions::default()).await
@@ -269,7 +282,7 @@ impl Hypercore {
     /// Read the block at `index` (Javascript's `core.get(index, opts)`).
     ///
     /// Resolves `Ok(Some(block))` once the block is stored locally. `Ok(None)` only happens
-    /// with [`GetOptions::wait`] `= false`, for a block that is not stored locally.
+    /// for a get that does not [wait](GetOptions::wait), for a block that is not stored locally.
     /// [`HypercoreError::Timeout`] means [`GetOptions::timeout`] elapsed first.
     ///
     /// Replication must be driven by someone for a waiting get to finish: a spawned
@@ -279,8 +292,9 @@ impl Hypercore {
     pub async fn get_with_options(
         &self,
         index: u64,
-        options: GetOptions,
+        mut options: GetOptions,
     ) -> Result<Option<Vec<u8>>, HypercoreError> {
+        options.wait.get_or_insert(!self.get_offline_by_default);
         Ok(self
             .inner
             .get(index, options)
@@ -855,7 +869,7 @@ pub(crate) mod tests {
         assert!(main.get(6).await?.is_some());
         assert!(
             clone
-                .get_with_options(6, GetOptions::without_waiting())
+                .get_with_options(6, GetOptions::offline())
                 .await?
                 .is_none()
         );

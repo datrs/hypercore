@@ -121,17 +121,11 @@ async fn step_5_clear_some(work_dir: &str) -> Result<()> {
     assert_eq!(info.length, 11);
     assert_eq!(info.byte_length, 12319);
     assert_eq!(info.contiguous_length, 5);
-    let missing = hypercore
-        .get_with_options(5, GetOptions::without_waiting())
-        .await?;
+    let missing = hypercore.get_with_options(5, GetOptions::offline()).await?;
     assert_eq!(missing, None);
-    let missing = hypercore
-        .get_with_options(7, GetOptions::without_waiting())
-        .await?;
+    let missing = hypercore.get_with_options(7, GetOptions::offline()).await?;
     assert_eq!(missing, None);
-    let missing = hypercore
-        .get_with_options(8, GetOptions::without_waiting())
-        .await?;
+    let missing = hypercore.get_with_options(8, GetOptions::offline()).await?;
     assert_eq!(missing, None);
     let third = hypercore.get(4).await?;
     assert_eq!(third.unwrap(), b"third");

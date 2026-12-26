@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+* `Hypercore::with_get_offline`: another handle to the core whose gets read only what
+  is stored locally unless their options say to wait, for what reads a core without options of its
+  own. JS `core.session({ wait: false })`. `GetOptions::wait` is an `Option<bool>` for it: `None`, the
+  default, leaves it to the handle.
+* `GetOptions::without_waiting` is now `GetOptions::offline`.
 * `Hypercore::peer_block_counts`: how many blocks of a range each peer has, to show how far each is
   with a download.
 * Hypercore 11 manifests, public: `Manifest`, `ManifestSigner`, `Prologue` and
@@ -94,7 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   peers: `Ok(true)` when the verified length grew, `Ok(false)` when peers confirmed there is
   nothing newer, `HypercoreError::Timeout` when nobody answered in time.
 * `Hypercore::get_with_options(index, GetOptions { wait, timeout })`, like JS
-  `core.get(index, opts)`. `GetOptions::without_waiting()` reads local data only.
+  `core.get(index, opts)`. `GetOptions::offline()` reads local data only.
 * `Hypercore::download(range)`, like JS `core.download({ start, end })`: replicators fetch the
   range's blocks while the returned `Download` lives, and dropping it cancels.
   `Download::done()` resolves once every block of a bounded range is local.

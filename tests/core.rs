@@ -78,7 +78,7 @@ async fn hypercore_make_read_only() -> Result<()> {
 /// `wait: false` reads only local data: a cleared block and one past the end are `None`
 /// straight away, where a plain `get` would wait for a peer to supply them.
 #[tokio::test]
-async fn get_without_waiting_returns_none_for_missing_blocks() -> Result<()> {
+async fn get_offline_returns_none_for_missing_blocks() -> Result<()> {
     let hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
         .build()
         .await?;
@@ -86,13 +86,49 @@ async fn get_without_waiting_returns_none_for_missing_blocks() -> Result<()> {
     hypercore.append(b"b").await?;
     hypercore.clear(1, 2).await?;
 
-    let local_only = GetOptions::without_waiting;
+    let local_only = GetOptions::offline;
     assert_eq!(
         hypercore.get_with_options(0, local_only()).await?,
         Some(b"a".to_vec())
     );
     assert_eq!(hypercore.get_with_options(1, local_only()).await?, None);
     assert_eq!(hypercore.get_with_options(2, local_only()).await?, None);
+    Ok(())
+}
+
+/// Gets on such a handle, and on its clone, read only local data unless told to wait. The handle it
+/// came from still waits, and each sees what is appended through the other.
+#[tokio::test]
+async fn the_default_of_a_handle_is_for_gets_that_do_not_say_whether_to_wait() -> Result<()> {
+    use hypercore::HypercoreError;
+    use std::time::Duration;
+
+    let hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    let get_offline = hypercore.with_get_offline();
+    hypercore.append(b"a").await?;
+    get_offline.append(b"b").await?;
+    hypercore.clear(1, 2).await?;
+
+    let reading = async {
+        for handle in [get_offline.clone(), get_offline.clone()] {
+            assert_eq!(handle.get(0).await?, Some(b"a".to_vec()));
+            assert_eq!(handle.get(1).await?, None);
+            assert_eq!(handle.get(2).await?, None);
+            let options = GetOptions::with_timeout(Duration::from_secs(60));
+            assert_eq!(handle.get_with_options(1, options).await?, None);
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), reading).await??;
+
+    let timeout = Some(Duration::from_millis(50));
+    for (handle, wait) in [(&hypercore, None), (&get_offline, Some(true))] {
+        let options = GetOptions { wait, timeout };
+        let result = handle.get_with_options(1, options).await;
+        assert!(matches!(result, Err(HypercoreError::Timeout { .. })));
+    }
     Ok(())
 }
 
@@ -232,7 +268,7 @@ async fn a_clear_and_an_append_at_the_same_time_queue() -> Result<()> {
         assert!(!reopened.has(1), "round {changes_before}");
         assert_eq!(
             reopened
-                .get_with_options(length_before, GetOptions::without_waiting())
+                .get_with_options(length_before, GetOptions::offline())
                 .await?,
             Some(b"appended".to_vec()),
             "round {changes_before}"
@@ -370,7 +406,7 @@ async fn a_get_of_a_block_cleared_part_way_does_not_return_zeros() -> Result<()>
     // Opened again, so that the get starts by reading tree nodes from disk.
     let core = open_hypercore(&path).await?;
     let reader = core.clone();
-    let mut get = std::pin::pin!(reader.get_with_options(2, GetOptions::without_waiting()));
+    let mut get = std::pin::pin!(reader.get_with_options(2, GetOptions::offline()));
     let polled = get.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     assert!(
         polled.is_pending(),

@@ -76,7 +76,7 @@ async fn assert_implementation_matches_model(ops: Vec<Op>) -> bool {
             Op::Get { index } => {
                 // Cleared or past-the-end blocks would be waited for by a plain `get`.
                 let data = hypercore
-                    .get_with_options(index, GetOptions::without_waiting())
+                    .get_with_options(index, GetOptions::offline())
                     .await
                     .expect("Get should be successful");
                 if index >= hypercore.info().length {

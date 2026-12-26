@@ -344,10 +344,10 @@ async fn replicate_data_after_connect() {
 
 /// Without replication, `wait: false` returns `None` immediately for a missing block.
 #[tokio::test]
-async fn get_without_waiting_returns_none_without_replicator() {
+async fn get_offline_returns_none_without_replicator() {
     let (_, reader) = make_writer_reader(&[b"hello"]).await;
     let block = reader
-        .get_with_options(0, GetOptions::without_waiting())
+        .get_with_options(0, GetOptions::offline())
         .await
         .unwrap();
     assert_eq!(block, None);
@@ -829,7 +829,7 @@ async fn download_fetches_a_bounded_range_without_gets() {
         assert!(reader.has(index), "block {index} was not downloaded");
         assert_eq!(
             reader
-                .get_with_options(index, GetOptions::without_waiting())
+                .get_with_options(index, GetOptions::offline())
                 .await
                 .unwrap(),
             Some(vec![index as u8])
@@ -912,7 +912,7 @@ async fn download_from_two_peers() {
     for index in 0..BLOCKS as u64 {
         assert_eq!(
             reader
-                .get_with_options(index, GetOptions::without_waiting())
+                .get_with_options(index, GetOptions::offline())
                 .await
                 .unwrap(),
             Some(vec![index as u8])
@@ -1567,7 +1567,7 @@ async fn get_all_via_attached_replicator(server: &Hypercore, reader: &Hypercore)
 async fn blocks_of(core: &Hypercore) -> Vec<Vec<u8>> {
     let mut blocks = vec![];
     for index in 0..core.info().length {
-        let options = GetOptions::without_waiting();
+        let options = GetOptions::offline();
         blocks.push(
             core.get_with_options(index, options)
                 .await
