@@ -1562,20 +1562,21 @@ impl Future for VerifyAndApplyProofFuture {
             }
 
             // Phase 1b: take the apply lock, then check the verified changeset still applies.
-            // Another proof may have been applied since this one was verified (the same
-            // upgrade from a second peer, typically). Then this one no longer applies, which is
-            // not an error: resolve `false` before writing anything, as JS does.
+            // Another proof may have been applied before or since this one was verified (the same
+            // upgrade from a second peer, typically). Then this one has nothing to add or no
+            // longer applies, which is not an error: resolve `false` before writing anything.
             if let Some(fut) = this.apply_lock_fut.as_mut() {
                 match Pin::new(fut).poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(guard) => {
                         this.apply_lock_fut = None;
                         this._apply_guard = Some(guard);
-                        {
-                            let inner = this.inner.lock().unwrap();
-                            if !inner.tree.commitable(this.changeset.as_ref().unwrap()) {
-                                return Poll::Ready(Ok(false));
-                            }
+                        let changeset = this.changeset.as_ref().unwrap();
+                        let adds_nothing = changeset.is_empty()
+                            && this.proof.block.is_none()
+                            && this.learned_manifest.is_none();
+                        if adds_nothing || !this.inner.lock().unwrap().tree.commitable(changeset) {
+                            return Poll::Ready(Ok(false));
                         }
 
                         if let Some(learned_manifest) = this.learned_manifest.take() {

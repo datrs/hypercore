@@ -890,7 +890,8 @@ pub(crate) mod tests {
     /// without writing anything, as JS's `_verifyExclusive` does. It used to fail with "Tree
     /// was modified during changeset" after writing its oplog entry and header, which ended
     /// replication with that peer and left the core inconsistent. Disk storage, so the applies'
-    /// writes suspend and interleave the way they do in a live reader.
+    /// writes usually suspend and interleave the way they do in a live reader. When they do not,
+    /// this is [`an_upgrade_the_core_already_has_changes_nothing`].
     #[tokio::test]
     async fn concurrent_upgrades_apply_once_and_the_other_is_not_an_error()
     -> Result<(), HypercoreError> {
@@ -941,6 +942,33 @@ pub(crate) mod tests {
         drop(reader);
         let reopened = open_reader(true).await?;
         assert_eq!(reopened.info().length, LENGTH);
+        Ok(())
+    }
+
+    /// The same upgrade from a second peer, arriving once the first is applied. It used to write an
+    /// empty oplog entry, announce an upgrade, and resolve `Ok(true)`.
+    #[tokio::test]
+    async fn an_upgrade_the_core_already_has_changes_nothing() -> Result<(), HypercoreError> {
+        const LENGTH: u64 = 10;
+        let writer = create_hypercore_with_data(LENGTH).await?;
+        let reader = crate::HypercoreBuilder::new(Storage::new_memory().await?)
+            .key(writer.key())
+            .build()
+            .await?;
+        let whole_core = Some(RequestUpgrade {
+            start: 0,
+            length: LENGTH,
+        });
+        let upgrade = (writer.create_proof(None, None, None, whole_core).await?).unwrap();
+        assert!(reader.verify_and_apply_proof(upgrade.clone()).await?);
+
+        let oplog_bytes = || ininner!(reader).oplog.entries_byte_length;
+        let oplog_bytes_before = oplog_bytes();
+        let mut events = reader.inner.event_subscribe();
+        assert!(!reader.verify_and_apply_proof(upgrade).await?);
+        assert_eq!(oplog_bytes(), oplog_bytes_before);
+        assert!(events.try_recv().is_err(), "nothing is announced");
+        assert_eq!(reader.info().length, LENGTH);
         Ok(())
     }
 

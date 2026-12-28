@@ -50,6 +50,11 @@ impl MerkleTreeChangeset {
         }
     }
 
+    /// Whether committing this would leave the tree as it is.
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.upgraded && self.nodes.is_empty()
+    }
+
     pub(crate) fn append(&mut self, data: &[u8]) -> usize {
         let len = data.len();
         let head = self.length * 2;
