@@ -60,7 +60,7 @@ async fn main() {
 
     // The two cleared values return None (a plain `get` would wait for a peer to supply
     // them), but the last one returns correctly
-    let local_only = GetOptions::without_waiting;
+    let local_only = GetOptions::offline;
     assert!(
         hypercore
             .get_with_options(3, local_only())

@@ -1,4 +1,5 @@
-//! Live replication between this crate and JS hypercore (the version in `tests/js`), over TCP.
+//! Live replication between this crate and JS hypercore 10 and 11 (`hypercore` and `hypercore-v11`
+//! in `tests/js`), over TCP.
 //!
 //! `js_interop.rs` checks that the two agree on the bytes on disk; this checks that they
 //! agree on the wire: the Noise handshake, the protomux channel, and hypercore's replication
@@ -17,10 +18,12 @@
 #![cfg(unix)]
 pub mod js;
 
-use std::{path::Path, sync::Once, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
-use hypercore::{Hypercore, HypercoreBuilder, PartialKeypair, Storage, VerifyingKey};
+use hypercore::{
+    Hypercore, HypercoreBuilder, Manifest, PartialKeypair, Prologue, Storage, generate_signing_key,
+};
 use hypercore_handshake::{
     Cipher, CipherTrait,
     state_machine::{SecStream, hc_specific::generate_keypair},
@@ -34,26 +37,16 @@ use uint24le_framing::Uint24LELengthPrefixedFraming;
 /// How long any one wait for the other side may take before the test fails instead of hanging.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-static INSTALL: Once = Once::new();
-
-/// `tests/js/node_modules`, installing it first if it is missing.
-fn node_modules() -> String {
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    let node_modules = format!("{manifest_dir}/tests/js/node_modules");
-    INSTALL.call_once(|| {
-        if !Path::new(&node_modules).join("hypercore").exists() {
-            js::install();
-        }
-    });
-    node_modules
-}
-
 /// Which side starts the Noise handshake. JS's `core.replicate(isInitiator)`.
 #[derive(Clone, Copy, Debug)]
 enum Initiator {
     Rust,
     Js,
 }
+
+/// The npm packages in `tests/js` with each version of hypercore.
+const HYPERCORE_10: &str = "hypercore";
+const HYPERCORE_11: &str = "hypercore-v11";
 
 /// A JS hypercore in a Node.js REPL, on storage that lasts as long as this does.
 struct JsPeer {
@@ -62,51 +55,64 @@ struct JsPeer {
 }
 
 impl JsPeer {
-    /// A JS peer with a writable core of its own.
+    /// A JS hypercore 10 peer with a writable core of its own.
     async fn writer() -> Result<Self> {
-        Self::start("core = new Hypercore(storage); await core.ready();").await
+        Self::start(HYPERCORE_10, "new Hypercore(storage)").await
     }
 
-    /// A JS peer with a read-only replica of the core whose public key is `key`.
-    async fn reader(key: &VerifyingKey) -> Result<Self> {
-        let key = data_encoding::HEXLOWER.encode(key.as_bytes());
-        Self::start(&format!(
-            "core = new Hypercore(storage, Buffer.from('{key}', 'hex')); await core.ready();"
-        ))
-        .await
+    /// A JS hypercore 10 peer with a read-only replica of the core with this `key`.
+    async fn reader(key: &[u8; 32]) -> Result<Self> {
+        Self::start_reader(HYPERCORE_10, key).await
     }
 
-    async fn start(make_core: &str) -> Result<Self> {
+    /// Like [`JsPeer::writer`] with hypercore 11, whose cores' keys are manifest hashes.
+    async fn writer_11() -> Result<Self> {
+        Self::start(HYPERCORE_11, "new Hypercore(storage)").await
+    }
+
+    /// Like [`JsPeer::reader`] with hypercore 11.
+    async fn reader_11(key: &[u8; 32]) -> Result<Self> {
+        Self::start_reader(HYPERCORE_11, key).await
+    }
+
+    async fn start_reader(package: &str, key: &[u8; 32]) -> Result<Self> {
+        let key = data_encoding::HEXLOWER.encode(key);
+        let new_core = format!("new Hypercore(storage, Buffer.from('{key}', 'hex'))");
+        Self::start(package, &new_core).await
+    }
+
+    /// Run the core made by the JS expression `new_core` on the hypercore in npm `package`.
+    async fn start(package: &str, new_core: &str) -> Result<Self> {
         let storage = TempDir::new()?;
         let mut config = Config::build()?;
-        config.imports.push(
-            "Hypercore = require('hypercore');
+        config.imports.push(format!(
+            "Hypercore = require('{package}');
 net = require('net');"
-                .into(),
-        );
+        ));
         config.after.push(
             "if (globalThis.peerSocket) peerSocket.destroy();
 if (globalThis.core) await core.close();"
                 .into(),
         );
-        config.path_to_node_modules = Some(node_modules());
+        config.path_to_node_modules = Some(js::node_modules());
         let mut repl = config.start().await?;
         let storage_path = storage.path().display().to_string();
-        repl.run(format!("storage = {storage_path:?}; {make_core}"))
-            .await?;
+        repl.run(format!(
+            "storage = {storage_path:?}; core = {new_core}; await core.ready();"
+        ))
+        .await?;
         Ok(Self {
             repl,
             _storage: storage,
         })
     }
 
-    async fn key(&mut self) -> Result<VerifyingKey> {
+    async fn key(&mut self) -> Result<[u8; 32]> {
         let key = self.text("output(core.key.toString('hex'))").await?;
-        let key: [u8; 32] = data_encoding::HEXLOWER
+        data_encoding::HEXLOWER
             .decode(key.as_bytes())?
             .try_into()
-            .map_err(|_| anyhow::anyhow!("a public key is 32 bytes"))?;
-        Ok(VerifyingKey::from_bytes(&key)?)
+            .map_err(|_| anyhow::anyhow!("a core key is 32 bytes"))
     }
 
     async fn append(&mut self, blocks: &[Vec<u8>]) -> Result<()> {
@@ -265,12 +271,28 @@ async fn rust_writer(blocks: &[Vec<u8>]) -> Result<Hypercore> {
     Ok(core)
 }
 
-async fn rust_reader(key: VerifyingKey) -> Result<Hypercore> {
-    Ok(HypercoreBuilder::new(Storage::new_memory().await?)
+/// A writer whose core's key is its manifest's hash, as JS hypercore 11 makes them.
+async fn rust_manifest_writer(blocks: &[Vec<u8>]) -> Result<Hypercore> {
+    let signing_key = generate_signing_key();
+    let public = signing_key.verifying_key();
+    let core = HypercoreBuilder::new(Storage::new_memory().await?)
+        .manifest(Manifest::default_signer(public.to_bytes()))
         .key_pair(PartialKeypair {
-            public: key,
-            secret: None,
+            public,
+            secret: Some(signing_key),
         })
+        .build()
+        .await?;
+    for block in blocks {
+        core.append(block).await?;
+    }
+    Ok(core)
+}
+
+/// A reader that knows only the core's key.
+async fn rust_reader(key: [u8; 32]) -> Result<Hypercore> {
+    Ok(HypercoreBuilder::new(Storage::new_memory().await?)
+        .key(key)
         .build()
         .await?)
 }
@@ -304,7 +326,7 @@ async fn rust_blocks(core: &Hypercore, start: u64, end_exclusive: u64) -> Result
 async fn rust_writer_to_js_reader(initiator: Initiator) -> Result<()> {
     let written = blocks(5, 32);
     let writer = rust_writer(&written).await?;
-    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let mut js = JsPeer::reader(&writer.key()).await?;
     let _serving = connect_rust(&mut js, &writer, initiator, Driving::Spawned).await?;
 
     assert_eq!(js.update_and_length().await?, 5);
@@ -345,12 +367,28 @@ async fn a_js_writer_replicates_to_a_rust_reader_rust_initiating() -> Result<()>
     js_writer_to_rust_reader(Initiator::Rust).await
 }
 
+/// A reader built from the writer's public key has the core key and discovery key JS gives the
+/// core. Both are the public key's for a compat core.
+#[tokio::test]
+async fn a_rust_reader_has_the_key_and_discovery_key_js_gives_the_core() -> Result<()> {
+    let mut js = JsPeer::writer().await?;
+    let reader = rust_reader(js.key().await?).await?;
+    let js_key = js.text("output(core.key.toString('hex'))").await?;
+    let js_discovery_key = js.text("output(core.discoveryKey.toString('hex'))").await?;
+    assert_eq!(data_encoding::HEXLOWER.encode(&reader.key()), js_key);
+    assert_eq!(
+        data_encoding::HEXLOWER.encode(&reader.discovery_key()),
+        js_discovery_key
+    );
+    js.stop().await
+}
+
 /// Blocks the Rust writer appends while connected reach the JS reader as they are written.
 #[tokio::test]
 async fn rust_appends_reach_a_connected_js_reader() -> Result<()> {
     let written = blocks(6, 32);
     let writer = rust_writer(&written[..2]).await?;
-    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let mut js = JsPeer::reader(&writer.key()).await?;
     let _serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned).await?;
     assert_eq!(js.update_and_length().await?, 2);
 
@@ -396,7 +434,7 @@ async fn js_appends_reach_a_connected_rust_reader() -> Result<()> {
 async fn a_js_reader_gets_one_block_from_a_rust_writer_and_nothing_else() -> Result<()> {
     let written = blocks(20, 32);
     let writer = rust_writer(&written).await?;
-    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let mut js = JsPeer::reader(&writer.key()).await?;
     let _serving = connect_rust(&mut js, &writer, Initiator::Rust, Driving::Spawned).await?;
 
     assert_eq!(js.update_and_length().await?, 20);
@@ -428,7 +466,7 @@ async fn a_rust_reader_gets_one_block_from_a_js_writer_and_nothing_else() -> Res
 async fn a_js_reader_downloads_many_large_blocks_from_a_rust_writer() -> Result<()> {
     let written = blocks(300, 4096);
     let writer = rust_writer(&written).await?;
-    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let mut js = JsPeer::reader(&writer.key()).await?;
     let _serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned).await?;
 
     assert_eq!(js.update_and_length().await?, 300);
@@ -486,7 +524,7 @@ async fn a_rust_replica_serves_a_js_writers_blocks_to_another_js_reader() -> Res
 async fn a_js_replica_serves_a_rust_writers_blocks_to_another_rust_reader() -> Result<()> {
     let written = blocks(10, 64);
     let writer = rust_writer(&written).await?;
-    let key = writer.key_pair().public;
+    let key = writer.key();
     let mut js_replica = JsPeer::reader(&key).await?;
     let serving = connect_rust(&mut js_replica, &writer, Initiator::Js, Driving::Spawned)
         .await?
@@ -529,7 +567,7 @@ async fn a_partial_rust_replica_serves_the_blocks_it_has_to_a_js_reader() -> Res
 #[tokio::test]
 async fn a_rust_writer_notices_a_js_reader_going_away() -> Result<()> {
     let writer = rust_writer(&blocks(3, 32)).await?;
-    let mut js = JsPeer::reader(&writer.key_pair().public).await?;
+    let mut js = JsPeer::reader(&writer.key()).await?;
     let serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned)
         .await?
         .expect("a spawned replicator");
@@ -542,4 +580,198 @@ async fn a_rust_writer_notices_a_js_reader_going_away() -> Result<()> {
         .context("the Rust replicator never ended after the JS peer went away")??;
     assert_eq!(writer.peer_count(), 0);
     Ok(())
+}
+
+/// A Rust reader with only the key of a hypercore 11 core gets the manifest from its JS writer, and
+/// passes it on to a JS reader that has only the key too.
+#[tokio::test]
+async fn a_js_11_writer_replicates_by_key_through_rust_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(10, 64);
+    let mut js_writer = JsPeer::writer_11().await?;
+    js_writer.append(&written).await?;
+    let key = js_writer.key().await?;
+    let replica = rust_reader(key).await?;
+    assert!(replica.manifest().is_none());
+    connect_rust(&mut js_writer, &replica, Initiator::Js, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&replica, 0, 10).await?, written);
+    let manifest = replica.manifest().context("the manifest was not learned")?;
+    assert_eq!(manifest.hash()?, key);
+    js_writer.disconnect().await?;
+    js_writer.stop().await?;
+
+    let mut js_reader = JsPeer::reader_11(&key).await?;
+    let _serving =
+        connect_rust(&mut js_reader, &replica, Initiator::Rust, Driving::Spawned).await?;
+    assert_eq!(js_reader.update_and_length().await?, 10);
+    assert_eq!(js_reader.blocks(0, 10).await?, written);
+    js_reader.stop().await
+}
+
+#[tokio::test]
+async fn a_rust_manifest_writer_replicates_by_key_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let writer = rust_manifest_writer(&written).await?;
+    let mut js = JsPeer::reader_11(&writer.key()).await?;
+    let _serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js.update_and_length().await?, 5);
+    assert_eq!(js.blocks(0, 5).await?, written);
+    js.stop().await
+}
+
+/// JS hypercore 11 asks for the manifest of a core that is still empty. The connection survives
+/// that, and serves what is appended later.
+#[tokio::test]
+async fn a_js_11_reader_gets_the_manifest_of_an_empty_rust_core() -> Result<()> {
+    let writer = rust_manifest_writer(&[]).await?;
+    let mut js = JsPeer::reader_11(&writer.key()).await?;
+    let _serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned).await?;
+    let wait_for_manifest = "while (!core.manifest) await new Promise((r) => setTimeout(r, 10));
+output('')";
+    js.text(wait_for_manifest).await?;
+
+    let written = blocks(3, 32);
+    for block in &written {
+        writer.append(block).await?;
+    }
+    assert_eq!(js.blocks(0, 3).await?, written);
+    js.stop().await
+}
+
+/// Hypercore 11 still makes cores whose key is their public key if told to. No manifest is sent
+/// for those.
+#[tokio::test]
+async fn a_js_11_compat_writer_replicates_by_key_to_a_rust_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let mut js = JsPeer::start(HYPERCORE_11, "new Hypercore(storage, { compat: true })").await?;
+    js.append(&written).await?;
+    let key = js.key().await?;
+    let reader = rust_reader(key).await?;
+    connect_rust(&mut js, &reader, Initiator::Rust, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&reader, 0, 5).await?, written);
+    let manifest = reader
+        .manifest()
+        .context("the core is known to be compat")?;
+    assert_eq!(manifest.signers[0].public_key, key);
+    js.stop().await
+}
+
+/// A JS hypercore 11 core without a signer, holding a prologue copied from a JS writer's blocks,
+/// replicates to a Rust reader that has only its key.
+#[tokio::test]
+async fn a_js_11_core_without_a_signer_replicates_by_key_to_a_rust_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let mut js = JsPeer::writer_11().await?;
+    js.append(&written).await?;
+    js.text(
+        "const source = core;
+const prologue = { hash: await source.treeHash(), length: source.length };
+core = new Hypercore(require('path').join(storage, 'fixed'), { manifest: { prologue } });
+await core.ready();
+await core.core.copyPrologue(source.state);
+await source.close();
+output('')",
+    )
+    .await?;
+    let key = js.key().await?;
+    let reader = rust_reader(key).await?;
+    connect_rust(&mut js, &reader, Initiator::Rust, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&reader, 0, 5).await?, written);
+    let manifest = reader.manifest().context("the manifest was not learned")?;
+    assert!(manifest.signers.is_empty());
+    assert_eq!(manifest.prologue.map(|prologue| prologue.length), Some(5));
+    js.stop().await
+}
+
+/// A Rust core without a signer has the key JS gives the same prologue, and replicates to a JS
+/// hypercore 11 reader that has only that key.
+#[tokio::test]
+async fn a_rust_core_without_a_signer_replicates_by_key_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let source = rust_writer(&written).await?;
+    let manifest = Manifest {
+        quorum: 0,
+        signers: vec![],
+        prologue: Some(Prologue {
+            hash: source.tree_hash(),
+            length: 5,
+        }),
+        ..Manifest::default_signer([0; 32])
+    };
+    let core = HypercoreBuilder::new(Storage::new_memory().await?)
+        .manifest(manifest)
+        .build()
+        .await?;
+    core.copy_prologue(&source).await?;
+
+    let mut js = JsPeer::reader_11(&core.key()).await?;
+    let _serving = connect_rust(&mut js, &core, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js.update_and_length().await?, 5);
+    assert_eq!(js.blocks(0, 5).await?, written);
+    js.stop().await
+}
+
+/// A core whose signer appended blocks after its prologue serves all of them to a JS reader.
+#[tokio::test]
+async fn a_rust_core_with_a_signer_and_a_prologue_replicates_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let source = rust_writer(&written[..2]).await?;
+    let signing_key = generate_signing_key();
+    let public = signing_key.verifying_key();
+    let manifest = Manifest {
+        prologue: Some(Prologue {
+            hash: source.tree_hash(),
+            length: 2,
+        }),
+        ..Manifest::default_signer(public.to_bytes())
+    };
+    let core = HypercoreBuilder::new(Storage::new_memory().await?)
+        .manifest(manifest)
+        .key_pair(PartialKeypair {
+            public,
+            secret: Some(signing_key),
+        })
+        .build()
+        .await?;
+    core.copy_prologue(&source).await?;
+    for block in &written[2..] {
+        core.append(block).await?;
+    }
+
+    let mut js = JsPeer::reader_11(&core.key()).await?;
+    let _serving = connect_rust(&mut js, &core, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js.blocks(0, 5).await?, written);
+    assert_eq!(js.length().await?, 5);
+    js.stop().await
+}
+
+/// The other way round. JS answers a request for everything with just the prologue first, so the
+/// Rust reader must ask again for the rest.
+#[tokio::test]
+async fn a_js_11_core_with_a_signer_and_a_prologue_replicates_to_a_rust_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let mut js = JsPeer::writer_11().await?;
+    js.append(&written[..2]).await?;
+    let hex: Vec<String> = written[2..]
+        .iter()
+        .map(|block| format!("'{}'", data_encoding::HEXLOWER.encode(block)))
+        .collect();
+    js.text(&format!(
+        "const source = core;
+const keyPair = require('hypercore-crypto').keyPair();
+const prologue = {{ hash: await source.treeHash(), length: source.length }};
+const manifest = {{ signers: [{{ publicKey: keyPair.publicKey }}], prologue }};
+core = new Hypercore(require('path').join(storage, 'signed'), {{ manifest, keyPair }});
+await core.ready();
+await core.core.copyPrologue(source.state);
+await source.close();
+for (const block of [{}]) await core.append(Buffer.from(block, 'hex'));
+output('')",
+        hex.join(", ")
+    ))
+    .await?;
+    let key = js.key().await?;
+    let reader = rust_reader(key).await?;
+    connect_rust(&mut js, &reader, Initiator::Rust, Driving::Attached).await?;
+    assert_eq!(rust_blocks(&reader, 0, 5).await?, written);
+    js.stop().await
 }

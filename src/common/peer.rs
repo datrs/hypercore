@@ -29,6 +29,7 @@ impl ValuelessProof {
             hash: self.hash.take(),
             seek: self.seek.take(),
             upgrade: self.upgrade.take(),
+            manifest: None,
         }
     }
 }

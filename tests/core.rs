@@ -2,16 +2,36 @@ pub mod common;
 
 use anyhow::Result;
 use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
-use hypercore::{GetOptions, Hypercore, HypercoreBuilder, PartialKeypair, Storage};
+use hypercore::{GetOptions, HypercoreBuilder, Storage};
 use hypercore_schema::{RequestBlock, RequestUpgrade};
+use std::{
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
 use tempfile::Builder;
 
-/// What a reader of `writer` is made with.
-fn public_key_only(writer: &Hypercore) -> PartialKeypair {
-    PartialKeypair {
-        public: writer.key_pair().public,
-        secret: None,
-    }
+/// Runs a test on a runtime that does all its disk IO on one thread, as
+/// [`poll_once_while_the_disk_is_busy`] needs.
+fn block_on_with_one_disk_thread<Output>(test: impl Future<Output = Output>) -> Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("the runtime starts")
+        .block_on(test)
+}
+
+/// Polls `future` once while the only disk thread is occupied, so that any disk IO it starts cannot
+/// have finished by the time this returns. Otherwise the IO is sometimes done before the poll is.
+fn poll_once_while_the_disk_is_busy<Polled: Future>(
+    future: Pin<&mut Polled>,
+) -> Poll<Polled::Output> {
+    let (release_disk_thread, disk_thread_released) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || disk_thread_released.recv());
+    let polled = future.poll(&mut Context::from_waker(Waker::noop()));
+    drop(release_disk_thread);
+    polled
 }
 
 #[tokio::test]
@@ -57,7 +77,7 @@ async fn hypercore_make_read_only() -> Result<()> {
         let hypercore = create_hypercore(&dir.path().to_string_lossy()).await?;
         hypercore.append(b"Hello").await?;
         hypercore.append(b"World!").await?;
-        hypercore.key_pair().clone()
+        hypercore.key_pair().unwrap()
     };
     assert!(storage_contains_data(
         dir.path(),
@@ -69,7 +89,7 @@ async fn hypercore_make_read_only() -> Result<()> {
         assert_eq!(&hypercore.get(0).await?.unwrap(), b"Hello");
         assert_eq!(&hypercore.get(1).await?.unwrap(), b"World!");
         assert!(hypercore.make_read_only().await?);
-        hypercore.key_pair().clone()
+        hypercore.key_pair().unwrap()
     };
     assert!(read_key_pair.secret.is_none());
     assert!(!storage_contains_data(
@@ -86,7 +106,7 @@ async fn hypercore_make_read_only() -> Result<()> {
 /// `wait: false` reads only local data: a cleared block and one past the end are `None`
 /// straight away, where a plain `get` would wait for a peer to supply them.
 #[tokio::test]
-async fn get_without_waiting_returns_none_for_missing_blocks() -> Result<()> {
+async fn get_offline_returns_none_for_missing_blocks() -> Result<()> {
     let hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
         .build()
         .await?;
@@ -94,13 +114,49 @@ async fn get_without_waiting_returns_none_for_missing_blocks() -> Result<()> {
     hypercore.append(b"b").await?;
     hypercore.clear(1, 2).await?;
 
-    let local_only = GetOptions::without_waiting;
+    let local_only = GetOptions::offline;
     assert_eq!(
         hypercore.get_with_options(0, local_only()).await?,
         Some(b"a".to_vec())
     );
     assert_eq!(hypercore.get_with_options(1, local_only()).await?, None);
     assert_eq!(hypercore.get_with_options(2, local_only()).await?, None);
+    Ok(())
+}
+
+/// Gets on such a handle, and on its clone, read only local data unless told to wait. The handle it
+/// came from still waits, and each sees what is appended through the other.
+#[tokio::test]
+async fn the_default_of_a_handle_is_for_gets_that_do_not_say_whether_to_wait() -> Result<()> {
+    use hypercore::HypercoreError;
+    use std::time::Duration;
+
+    let hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    let get_offline = hypercore.with_get_offline();
+    hypercore.append(b"a").await?;
+    get_offline.append(b"b").await?;
+    hypercore.clear(1, 2).await?;
+
+    let reading = async {
+        for handle in [get_offline.clone(), get_offline.clone()] {
+            assert_eq!(handle.get(0).await?, Some(b"a".to_vec()));
+            assert_eq!(handle.get(1).await?, None);
+            assert_eq!(handle.get(2).await?, None);
+            let options = GetOptions::with_timeout(Duration::from_secs(60));
+            assert_eq!(handle.get_with_options(1, options).await?, None);
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), reading).await??;
+
+    let timeout = Some(Duration::from_millis(50));
+    for (handle, wait) in [(&hypercore, None), (&get_offline, Some(true))] {
+        let options = GetOptions { wait, timeout };
+        let result = handle.get_with_options(1, options).await;
+        assert!(matches!(result, Err(HypercoreError::Timeout { .. })));
+    }
     Ok(())
 }
 
@@ -154,34 +210,30 @@ async fn get_past_length_resolves_on_local_append() -> Result<()> {
 
 /// A read from disk that was polled once and then left alone, as a replicator paused partway
 /// through serving a block is, does not block the core's other operations on that file.
-#[tokio::test]
-async fn an_append_is_not_blocked_by_a_disk_read_polled_once_and_abandoned() -> Result<()> {
-    use std::{
-        future::Future,
-        task::{Context, Waker},
-        time::Duration,
-    };
+#[test]
+fn an_append_is_not_blocked_by_a_disk_read_polled_once_and_abandoned() -> Result<()> {
+    block_on_with_one_disk_thread(async {
+        use std::time::Duration;
 
-    let dir = Builder::new().prefix("paused_read").tempdir()?;
-    let core = HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
-        .build()
-        .await?;
-    core.append(b"first").await?;
+        let dir = Builder::new().prefix("paused_read").tempdir()?;
+        let core = HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
+            .build()
+            .await?;
+        core.append(b"first").await?;
 
-    let mut paused_get = std::pin::pin!(core.get(0));
-    let polled = paused_get
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()));
-    assert!(
-        polled.is_pending(),
-        "precondition: the read is waiting on the disk"
-    );
+        let mut paused_get = std::pin::pin!(core.get(0));
+        let polled = poll_once_while_the_disk_is_busy(paused_get.as_mut());
+        assert!(
+            polled.is_pending(),
+            "precondition: the read is waiting on the disk"
+        );
 
-    tokio::time::timeout(Duration::from_secs(5), core.append(b"second"))
-        .await
-        .expect("the append waited forever behind the paused read")?;
-    assert_eq!(paused_get.await?, Some(b"first".to_vec()));
-    Ok(())
+        tokio::time::timeout(Duration::from_secs(5), core.append(b"second"))
+            .await
+            .expect("the append waited forever behind the paused read")?;
+        assert_eq!(paused_get.await?, Some(b"first".to_vec()));
+        Ok(())
+    })
 }
 
 /// On disk, where an append pauses part way for the others to run. Each one's data used to be
@@ -240,7 +292,7 @@ async fn a_clear_and_an_append_at_the_same_time_queue() -> Result<()> {
         assert!(!reopened.has(1), "round {changes_before}");
         assert_eq!(
             reopened
-                .get_with_options(length_before, GetOptions::without_waiting())
+                .get_with_options(length_before, GetOptions::offline())
                 .await?,
             Some(b"appended".to_vec()),
             "round {changes_before}"
@@ -264,7 +316,7 @@ async fn a_clear_keeps_a_neighbouring_block_arriving_at_the_same_time() -> Resul
         let dir = Builder::new().prefix("clear_and_receive").tempdir()?;
         let reader =
             HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
-                .key_pair(public_key_only(&writer))
+                .key(writer.key())
                 .build()
                 .await?;
         let block_proof = async |index: u64, upgrade: Option<RequestUpgrade>| -> Result<_> {
@@ -335,7 +387,7 @@ async fn clear_the_only_block_a_reader_holds() -> Result<()> {
     }
     for held in 0..LENGTH {
         let reader = HypercoreBuilder::new(Storage::new_memory().await?)
-            .key_pair(public_key_only(&writer))
+            .key(writer.key())
             .build()
             .await?;
         let block = RequestBlock {
@@ -360,33 +412,30 @@ async fn clear_the_only_block_a_reader_holds() -> Result<()> {
 }
 
 /// A `get` that has yet to read the block when it is cleared used to return the zeros left behind.
-#[tokio::test]
-async fn a_get_of_a_block_cleared_part_way_does_not_return_zeros() -> Result<()> {
-    use std::{
-        future::Future,
-        task::{Context, Waker},
-    };
+#[test]
+fn a_get_of_a_block_cleared_part_way_does_not_return_zeros() -> Result<()> {
+    block_on_with_one_disk_thread(async {
+        let dir = Builder::new().prefix("get_and_clear").tempdir()?;
+        let path = dir.path().to_string_lossy().to_string();
+        let core = create_hypercore(&path).await?;
+        for index in 0..8u8 {
+            core.append(&[index + 1; 10]).await?;
+        }
+        drop(core);
 
-    let dir = Builder::new().prefix("get_and_clear").tempdir()?;
-    let path = dir.path().to_string_lossy().to_string();
-    let core = create_hypercore(&path).await?;
-    for index in 0..8u8 {
-        core.append(&[index + 1; 10]).await?;
-    }
-    drop(core);
-
-    // Opened again, so that the get starts by reading tree nodes from disk.
-    let core = open_hypercore(&path).await?;
-    let reader = core.clone();
-    let mut get = std::pin::pin!(reader.get_with_options(2, GetOptions::without_waiting()));
-    let polled = get.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    assert!(
-        polled.is_pending(),
-        "precondition: the get is waiting on the disk"
-    );
-    core.clear(2, 3).await?;
-    assert_eq!(get.await?, None);
-    Ok(())
+        // Opened again, so that the get starts by reading tree nodes from disk.
+        let core = open_hypercore(&path).await?;
+        let reader = core.clone();
+        let mut get = std::pin::pin!(reader.get_with_options(2, GetOptions::offline()));
+        let polled = poll_once_while_the_disk_is_busy(get.as_mut());
+        assert!(
+            polled.is_pending(),
+            "precondition: the get is waiting on the disk"
+        );
+        core.clear(2, 3).await?;
+        assert_eq!(get.await?, None);
+        Ok(())
+    })
 }
 
 #[tokio::test]
