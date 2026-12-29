@@ -375,45 +375,6 @@ async fn get_waits_for_a_replicator_attached_later() {
     writer_rep.abort();
 }
 
-/// Same race, with the reader's replication spawned (driven elsewhere) after the `get`
-/// started: the new peer registering (`PeerSync`) is what has to wake the `get` so it
-/// re-emits `Get` to that peer. The reader is upgraded to the writer's length beforehand, so
-/// no `DataUpgrade` can wake it instead.
-#[tokio::test]
-async fn get_waits_for_replication_spawned_later() {
-    let (writer, reader) = make_writer_reader(&[b"hello"]).await;
-    let upgrade_only = writer
-        .create_proof(
-            None,
-            None,
-            None,
-            Some(hypercore_schema::RequestUpgrade {
-                start: 0,
-                length: 1,
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(reader.verify_and_apply_proof(upgrade_only).await.unwrap());
-    assert_eq!(reader.info().length, 1);
-    let (writer_stream, reader_stream) = connected_pair();
-    let writer_rep = tokio::spawn(writer.replicate(writer_stream));
-
-    let reader_for_spawn = reader.clone();
-    let reader_rep = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        reader_for_spawn.replicate(reader_stream).await
-    });
-    let block = tokio::time::timeout(Duration::from_secs(5), reader.get(0))
-        .await
-        .expect("timed out")
-        .unwrap();
-    assert_eq!(block, Some(b"hello".to_vec()));
-    writer_rep.abort();
-    reader_rep.abort();
-}
-
 /// `attach_replicator` makes `reader.get()` drive replication itself — no spawn needed for
 /// the reader side.
 #[tokio::test]

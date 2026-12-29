@@ -1,18 +1,9 @@
 pub mod common;
 
 use anyhow::Result;
-use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
-use hypercore::{GetOptions, Hypercore, HypercoreBuilder, PartialKeypair, Storage};
-use hypercore_schema::{RequestBlock, RequestUpgrade};
+use common::{create_hypercore, get_test_key_pair, open_hypercore};
+use hypercore::{GetOptions, HypercoreBuilder, Storage};
 use tempfile::Builder;
-
-/// What a reader of `writer` is made with.
-fn public_key_only(writer: &Hypercore) -> PartialKeypair {
-    PartialKeypair {
-        public: writer.key_pair().public,
-        secret: None,
-    }
-}
 
 #[tokio::test]
 async fn hypercore_new() -> Result<()> {
@@ -44,42 +35,6 @@ async fn hypercore_open_with_key_pair_error() -> Result<()> {
             .await
             .is_err()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn hypercore_make_read_only() -> Result<()> {
-    let dir = Builder::new()
-        .prefix("hypercore_make_read_only")
-        .tempdir()
-        .unwrap();
-    let write_key_pair = {
-        let hypercore = create_hypercore(&dir.path().to_string_lossy()).await?;
-        hypercore.append(b"Hello").await?;
-        hypercore.append(b"World!").await?;
-        hypercore.key_pair().clone()
-    };
-    assert!(storage_contains_data(
-        dir.path(),
-        &write_key_pair.secret.as_ref().unwrap().to_bytes()
-    ));
-    assert!(write_key_pair.secret.is_some());
-    let read_key_pair = {
-        let mut hypercore = open_hypercore(&dir.path().to_string_lossy()).await?;
-        assert_eq!(&hypercore.get(0).await?.unwrap(), b"Hello");
-        assert_eq!(&hypercore.get(1).await?.unwrap(), b"World!");
-        assert!(hypercore.make_read_only().await?);
-        hypercore.key_pair().clone()
-    };
-    assert!(read_key_pair.secret.is_none());
-    assert!(!storage_contains_data(
-        dir.path(),
-        &write_key_pair.secret.as_ref().unwrap().to_bytes()[16..],
-    ));
-
-    let hypercore = open_hypercore(&dir.path().to_string_lossy()).await?;
-    assert_eq!(&hypercore.get(0).await?.unwrap(), b"Hello");
-    assert_eq!(&hypercore.get(1).await?.unwrap(), b"World!");
     Ok(())
 }
 
@@ -245,116 +200,6 @@ async fn a_clear_and_an_append_at_the_same_time_queue() -> Result<()> {
             Some(b"appended".to_vec()),
             "round {changes_before}"
         );
-    }
-    Ok(())
-}
-
-/// Clearing deletes everything between the stored blocks around the range, so it must know of a
-/// block that is being stored there.
-#[tokio::test]
-async fn a_clear_keeps_a_neighbouring_block_arriving_at_the_same_time() -> Result<()> {
-    const LENGTH: u64 = 4;
-    let writer = HypercoreBuilder::new(Storage::new_memory().await?)
-        .build()
-        .await?;
-    for index in 0..LENGTH {
-        writer.append(&[index as u8 + 1; 10]).await?;
-    }
-    for round in 0..40 {
-        let dir = Builder::new().prefix("clear_and_receive").tempdir()?;
-        let reader =
-            HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
-                .key_pair(public_key_only(&writer))
-                .build()
-                .await?;
-        let block_proof = async |index: u64, upgrade: Option<RequestUpgrade>| -> Result<_> {
-            let nodes = reader.missing_nodes(index).await?;
-            let block = Some(RequestBlock { index, nodes });
-            Ok(writer
-                .create_proof(block, None, None, upgrade)
-                .await?
-                .expect("the writer has the block"))
-        };
-        let upgrade = RequestUpgrade {
-            start: 0,
-            length: LENGTH,
-        };
-        reader
-            .verify_and_apply_proof(block_proof(1, Some(upgrade)).await?)
-            .await?;
-        reader
-            .verify_and_apply_proof(block_proof(3, None).await?)
-            .await?;
-        let arriving = block_proof(2, None).await?;
-
-        let mut clearing_reader = reader.clone();
-        let (cleared, applied) = tokio::join!(
-            clearing_reader.clear(1, 2),
-            reader.verify_and_apply_proof(arriving)
-        );
-        cleared?;
-        assert!(applied?);
-        assert_eq!(reader.get(2).await?, Some(vec![3; 10]), "round {round}");
-        assert!(!reader.has(1));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn making_a_core_read_only_during_an_append_removes_the_secret_key() -> Result<()> {
-    for round in 0..20 {
-        let dir = Builder::new().prefix("read_only_and_append").tempdir()?;
-        let path = dir.path().to_string_lossy().to_string();
-        let core = create_hypercore(&path).await?;
-        core.append(b"first").await?;
-
-        let mut core_made_read_only = core.clone();
-        let (appended, made_read_only) =
-            tokio::join!(core.append(b"second"), core_made_read_only.make_read_only());
-        appended?;
-        assert!(made_read_only?);
-        assert!(!core.info().writeable, "round {round}");
-        drop((core, core_made_read_only));
-
-        let reopened = open_hypercore(&path).await?;
-        assert!(!reopened.info().writeable, "round {round}");
-        assert_eq!(reopened.info().length, 2, "round {round}");
-    }
-    Ok(())
-}
-
-/// A reader that holds only some blocks does not have the tree nodes of the rest.
-#[tokio::test]
-async fn clear_the_only_block_a_reader_holds() -> Result<()> {
-    const LENGTH: u64 = 8;
-    let writer = HypercoreBuilder::new(Storage::new_memory().await?)
-        .build()
-        .await?;
-    for index in 0..LENGTH {
-        writer.append(&[index as u8; 10]).await?;
-    }
-    for held in 0..LENGTH {
-        let mut reader = HypercoreBuilder::new(Storage::new_memory().await?)
-            .key_pair(public_key_only(&writer))
-            .build()
-            .await?;
-        let block = RequestBlock {
-            index: held,
-            nodes: reader.missing_nodes(held).await?,
-        };
-        let upgrade = RequestUpgrade {
-            start: 0,
-            length: LENGTH,
-        };
-        let proof = writer
-            .create_proof(Some(block), None, None, Some(upgrade))
-            .await?
-            .expect("the writer has the block");
-        assert!(reader.verify_and_apply_proof(proof).await?);
-        assert!(reader.has(held));
-
-        reader.clear(held, held + 1).await?;
-        assert!(!reader.has(held));
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
-use std::{io::prelude::*, path::Path};
+use std::path::Path;
 
 use hypercore::{Hypercore, HypercoreBuilder, PartialKeypair, Storage};
 
@@ -77,21 +77,4 @@ pub fn hash_file(file: String) -> Option<String> {
             Some(hash)
         }
     }
-}
-
-pub fn storage_contains_data(dir: &Path, data: &[u8]) -> bool {
-    for file_name in ["bitfield", "data", "oplog", "tree"] {
-        let file_path = dir.join(file_name);
-        let mut file = std::fs::File::open(file_path).unwrap();
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer).unwrap();
-        if is_sub(&buffer, data) {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_sub<T: PartialEq>(haystack: &[T], needle: &[T]) -> bool {
-    haystack.windows(needle.len()).any(|c| c == needle)
 }

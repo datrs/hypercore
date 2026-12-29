@@ -13,7 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+* **Breaking:** `Hypercore::get` and `Hypercore::get_with_options` return a `GetFuture`, an owned
+  future that can be stored, raced or dropped to cancel the get, instead of being `async fn`s.
+
 ### Removed
+
+* **Breaking:** `Hypercore::create_proof`, `Hypercore::verify_and_apply_proof`,
+  `Hypercore::missing_nodes` and `Hypercore::missing_nodes_from_merkle_tree_index`. They were for
+  replicating by hand, which `Hypercore::replicate` and `Hypercore::attach_channel` now do. The
+  `replication` example uses `replicate`.
+* **Breaking:** `Hypercore::make_read_only`. JS hypercore 11 has no counterpart.
 
 ### Fixed
 

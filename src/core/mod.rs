@@ -1,7 +1,6 @@
 //! Hypercore's main abstraction. Exposes an append-only, secure log structure.
 pub(crate) mod inner;
 
-use futures::future::Either;
 use std::pin::Pin;
 
 use tracing::instrument;
@@ -14,7 +13,6 @@ use crate::{
     crypto::PartialKeypair,
     storage::Storage,
 };
-use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
 pub(crate) use inner::HypercoreInner;
 use inner::update_contiguous_length;
@@ -358,181 +356,15 @@ impl Hypercore {
     pub fn key_pair(&self) -> PartialKeypair {
         self.inner.key_pair()
     }
-
-    /// Create a proof for given request
-    #[instrument(err, skip_all)]
-    pub async fn create_proof(
-        &self,
-        block: Option<RequestBlock>,
-        hash: Option<RequestBlock>,
-        seek: Option<RequestSeek>,
-        upgrade: Option<RequestUpgrade>,
-    ) -> Result<Option<Proof>, HypercoreError> {
-        self.inner.create_proof(block, hash, seek, upgrade).await
-    }
-
-    /// Verify and apply proof received from peer, returns true if changed, false if not
-    /// possible to apply.
-    #[instrument(skip_all)]
-    pub async fn verify_and_apply_proof(&self, proof: Proof) -> Result<bool, HypercoreError> {
-        self.inner.verify_and_apply_proof(proof).await
-    }
-
-    #[allow(dead_code)]
-    async fn verify_and_apply_proof_old(&self, proof: &Proof) -> Result<bool, HypercoreError> {
-        if proof.fork != ininner!(self).tree.fork {
-            return Ok(false);
-        }
-        let changeset = self.inner.verify_proof(proof.clone()).await?;
-        if !ininner!(self).tree.commitable(&changeset) {
-            return Ok(false);
-        }
-
-        // In javascript there's _verifyExclusive and _verifyShared based on changeset.upgraded, but
-        // here we do only one. _verifyShared groups together many subsequent changesets into a single
-        // oplog push, and then flushes in the end only for the whole group.
-        let bitfield_update: Option<BitfieldUpdate> = if let Some(block) = &proof.block.as_ref() {
-            let byte_offset = match {
-                ininner!(self)
-                    .tree
-                    .byte_offset_in_changeset(block.index, &changeset, None)?
-            } {
-                Either::Right(value) => value,
-                Either::Left(instructions) => {
-                    let infos = {
-                        ininner!(self)
-                            .storage
-                            .read_infos_to_vec(Vec::from(instructions))
-                    }
-                    .await?;
-                    match ininner!(self).tree.byte_offset_in_changeset(
-                        block.index,
-                        &changeset,
-                        Some(&infos),
-                    )? {
-                        Either::Right(value) => value,
-                        Either::Left(_) => {
-                            return Err(HypercoreError::InvalidOperation {
-                                context: format!(
-                                    "Could not read offset for index {} from tree",
-                                    block.index
-                                ),
-                            });
-                        }
-                    }
-                }
-            };
-
-            // Write the value to the block store
-            let info_to_flush = ininner!(self).block_store.put(&block.value, byte_offset);
-            { ininner!(self).storage.flush_info(info_to_flush) }.await?;
-
-            // Return a bitfield update for the given value
-            Some(BitfieldUpdate {
-                drop: false,
-                start: block.index,
-                length: 1,
-            })
-        } else {
-            // Only from DataBlock can there be changes to the bitfield
-            None
-        };
-
-        // Append the changeset to the Oplog
-        let outcome = {
-            let HypercoreInnerInner { oplog, header, .. } = &mut *ininner!(self);
-            oplog.append_changeset(&changeset, bitfield_update.clone(), false, header)?
-        };
-        {
-            ininner!(self)
-                .storage
-                .flush_infos(Vec::from(outcome.infos_to_flush))
-        }
-        .await?;
-        ininner!(self).header = outcome.header;
-
-        if let Some(bitfield_update) = &bitfield_update {
-            // Write to bitfield
-            ininner!(self).bitfield.update(bitfield_update);
-
-            // Contiguous length is known only now
-            {
-                let HypercoreInnerInner {
-                    bitfield, header, ..
-                } = &mut *ininner!(self);
-                update_contiguous_length(header, bitfield, bitfield_update);
-            }
-        }
-
-        // Commit changeset to in-memory tree
-        ininner!(self).tree.commit(changeset)?;
-
-        // Now ready to flush
-        if self.inner.should_flush_bitfield_and_tree_and_oplog() {
-            self.inner.flush_bitfield_and_tree_and_oplog(false).await?;
-        }
-
-        if proof.upgrade.is_some() {
-            // Notify replicator if we receieved an upgrade
-            let _ = ininner!(self)
-                .events
-                .send(crate::replication::events::DataUpgrade {});
-        }
-
-        // Notify replicator if we receieved a bitfield update
-        if let Some(ref bitfield) = bitfield_update {
-            let _ = ininner!(self)
-                .events
-                .send(crate::replication::events::Have::from(bitfield));
-        }
-        Ok(true)
-    }
-
-    /// Used to fill the nodes field of a `RequestBlock` during
-    /// synchronization.
-    #[instrument(err, skip(self))]
-    pub async fn missing_nodes(&self, index: u64) -> Result<u64, HypercoreError> {
-        self.inner
-            .missing_nodes_from_merkle_tree_index(index * 2)
-            .await
-    }
-
-    /// Get missing nodes using a merkle tree index. Advanced variant of missing_nodes
-    /// that allow for special cases of searching directly from the merkle tree.
-    #[instrument(err, skip(self))]
-    pub async fn missing_nodes_from_merkle_tree_index(
-        &self,
-        merkle_tree_index: u64,
-    ) -> Result<u64, HypercoreError> {
-        self.inner
-            .missing_nodes_from_merkle_tree_index(merkle_tree_index)
-            .await
-    }
-
-    /// Makes the hypercore read-only by deleting the secret key. Returns true if the
-    /// hypercore was changed, false if the hypercore was already read-only. This is useful
-    /// in scenarios where a hypercore should be made immutable after initial values have
-    /// been stored.
-    #[instrument(err, skip_all)]
-    pub async fn make_read_only(&mut self) -> Result<bool, HypercoreError> {
-        // An append under way would put the secret key back with its header.
-        let apply_lock = ininner!(self).apply_lock.clone();
-        let _applying = apply_lock.lock().await;
-
-        if ininner!(self).key_pair.secret.is_some() {
-            ininner!(self).key_pair.secret = None;
-            ininner!(self).header.key_pair.secret = None;
-            // Need to flush clearing traces to make sure both oplog slots are cleared
-            { ininner!(self).flush_bitfield_and_tree_and_oplog(true) }.await?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
 }
 
 #[cfg(test)]
+mod proof_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
+    use hypercore_schema::{RequestBlock, RequestSeek, RequestUpgrade};
+
     use super::*;
     use crate::crypto::{PartialKeypair, generate_signing_key};
 
@@ -541,6 +373,7 @@ pub(crate) mod tests {
         let hypercore = create_hypercore_with_data(10).await?;
 
         let proof = hypercore
+            .inner
             .create_proof(Some(RequestBlock { index: 4, nodes: 2 }), None, None, None)
             .await?
             .unwrap();
@@ -558,6 +391,7 @@ pub(crate) mod tests {
     async fn core_create_proof_block_and_upgrade() -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 0 }),
                 None,
@@ -589,6 +423,7 @@ pub(crate) mod tests {
     async fn core_create_proof_block_and_upgrade_and_additional() -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 0 }),
                 None,
@@ -621,6 +456,7 @@ pub(crate) mod tests {
     {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 1, nodes: 0 }),
                 None,
@@ -652,6 +488,7 @@ pub(crate) mod tests {
     -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 1, nodes: 0 }),
                 None,
@@ -683,6 +520,7 @@ pub(crate) mod tests {
     async fn core_create_proof_block_and_seek_1_no_upgrade() -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 2 }),
                 None,
@@ -705,6 +543,7 @@ pub(crate) mod tests {
     async fn core_create_proof_block_and_seek_2_no_upgrade() -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 2 }),
                 None,
@@ -727,6 +566,7 @@ pub(crate) mod tests {
     async fn core_create_proof_block_and_seek_3_no_upgrade() -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 2 }),
                 None,
@@ -751,6 +591,7 @@ pub(crate) mod tests {
     async fn core_create_proof_block_and_seek_to_tree_no_upgrade() -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(16).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 0, nodes: 4 }),
                 None,
@@ -776,6 +617,7 @@ pub(crate) mod tests {
     async fn core_create_proof_block_and_seek_with_upgrade() -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 Some(RequestBlock { index: 4, nodes: 2 }),
                 None,
@@ -806,6 +648,7 @@ pub(crate) mod tests {
     async fn core_create_proof_seek_with_upgrade() -> Result<(), HypercoreError> {
         let hypercore = create_hypercore_with_data(10).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 None,
                 None,
@@ -837,6 +680,7 @@ pub(crate) mod tests {
         // Invalid clone hypercore with a different public key
         let hypercore_clone = create_hypercore_with_data(0).await?;
         let proof = hypercore
+            .inner
             .create_proof(
                 None,
                 Some(RequestBlock { index: 6, nodes: 0 }),
@@ -848,7 +692,13 @@ pub(crate) mod tests {
             )
             .await?
             .unwrap();
-        assert!(hypercore_clone.verify_and_apply_proof(proof).await.is_err());
+        assert!(
+            hypercore_clone
+                .inner
+                .verify_and_apply_proof(proof)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -864,8 +714,12 @@ pub(crate) mod tests {
         )
         .await?;
         let index = 6;
-        let nodes = clone.missing_nodes(index).await?;
+        let nodes = clone
+            .inner
+            .missing_nodes_from_merkle_tree_index(index * 2)
+            .await?;
         let proof = main
+            .inner
             .create_proof(
                 None,
                 Some(RequestBlock { index, nodes }),
@@ -877,7 +731,7 @@ pub(crate) mod tests {
             )
             .await?
             .unwrap();
-        assert!(clone.verify_and_apply_proof(proof).await?);
+        assert!(clone.inner.verify_and_apply_proof(proof).await?);
         let main_info = main.info();
         let clone_info = clone.info();
         assert_eq!(main_info.byte_length, clone_info.byte_length);
@@ -892,12 +746,16 @@ pub(crate) mod tests {
 
         // Fetch data for index 6 and verify it is found
         let index = 6;
-        let nodes = clone.missing_nodes(index).await?;
+        let nodes = clone
+            .inner
+            .missing_nodes_from_merkle_tree_index(index * 2)
+            .await?;
         let proof = main
+            .inner
             .create_proof(Some(RequestBlock { index, nodes }), None, None, None)
             .await?
             .unwrap();
-        assert!(clone.verify_and_apply_proof(proof).await?);
+        assert!(clone.inner.verify_and_apply_proof(proof).await?);
         Ok(())
     }
 
@@ -929,7 +787,7 @@ pub(crate) mod tests {
         };
         let reader = open_reader(false).await?;
         let upgrade_to_writer_length = || {
-            writer.create_proof(
+            writer.inner.create_proof(
                 None,
                 None,
                 None,
@@ -943,8 +801,8 @@ pub(crate) mod tests {
         let from_peer_b = upgrade_to_writer_length().await?.unwrap();
 
         let (applied_a, applied_b) = futures::join!(
-            reader.verify_and_apply_proof(from_peer_a),
-            reader.verify_and_apply_proof(from_peer_b),
+            reader.inner.verify_and_apply_proof(from_peer_a),
+            reader.inner.verify_and_apply_proof(from_peer_b),
         );
         let (applied_a, applied_b) = (applied_a?, applied_b?);
         assert!(

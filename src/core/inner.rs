@@ -564,14 +564,6 @@ impl HypercoreInner {
             .flush_bitfield_and_tree_and_oplog(clear_traces)
     }
 
-    pub(crate) fn verify_proof(&self, proof: Proof) -> VerifyProofFuture {
-        VerifyProofFuture {
-            inner: self.inner.clone(),
-            proof,
-            infos: None,
-            pending_read: None,
-        }
-    }
     pub(crate) fn missing_nodes_from_merkle_tree_index(
         &self,
         merkle_tree_index: u64,
