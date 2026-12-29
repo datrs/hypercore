@@ -1,6 +1,8 @@
 //! Hypercore's main abstraction. Exposes an append-only, secure log structure.
 pub(crate) mod inner;
 
+use std::pin::Pin;
+
 use tracing::instrument;
 
 #[cfg(feature = "cache")]
@@ -119,6 +121,29 @@ pub struct Info {
     pub fork: u64,
     /// True if hypercore is writeable, false if read-only
     pub writeable: bool,
+}
+
+pub struct GetFuture {
+    get_block: inner::GetFuture,
+}
+
+impl std::fmt::Debug for GetFuture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GetFuture").finish_non_exhaustive()
+    }
+}
+
+impl Future for GetFuture {
+    type Output = Result<Option<Vec<u8>>, HypercoreError>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().get_block)
+            .poll(cx)
+            .map_ok(|block| block.map(<[u8]>::into_vec))
+    }
 }
 
 impl Hypercore {
@@ -274,9 +299,8 @@ impl Hypercore {
     /// no peer is replicating the core yet. Use [`GetOptions::offline`] or
     /// [`Hypercore::with_get_offline`] to read only local data, or [`GetOptions::with_timeout`] to
     /// bound the wait.
-    #[instrument(err, skip(self))]
-    pub async fn get(&self, index: u64) -> Result<Option<Vec<u8>>, HypercoreError> {
-        self.get_with_options(index, GetOptions::default()).await
+    pub fn get(&self, index: u64) -> GetFuture {
+        self.get_with_options(index, GetOptions::default())
     }
 
     /// Read the block at `index` (Javascript's `core.get(index, opts)`).
@@ -288,18 +312,12 @@ impl Hypercore {
     /// Replication must be driven by someone for a waiting get to finish: a spawned
     /// [`Replicator`](crate::replication::Replicator) or channel future, or one attached with
     /// [`Hypercore::attach_replicator`], which this future then drives while it waits.
-    #[instrument(err, skip(self))]
-    pub async fn get_with_options(
-        &self,
-        index: u64,
-        mut options: GetOptions,
-    ) -> Result<Option<Vec<u8>>, HypercoreError> {
+    #[instrument]
+    pub fn get_with_options(&self, index: u64, mut options: GetOptions) -> GetFuture {
         options.wait.get_or_insert(!self.get_offline_by_default);
-        Ok(self
-            .inner
-            .get(index, options)
-            .await?
-            .map(|block| block.into_vec()))
+        GetFuture {
+            get_block: self.inner.get(index, options),
+        }
     }
 
     /// Clear data for entries between start and end (exclusive) indexes.
