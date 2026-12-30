@@ -833,7 +833,7 @@ impl GetFuture {
         &mut self,
         cx: &mut Context<'_>,
         inner: std::sync::MutexGuard<'_, HypercoreInnerInner>,
-    ) -> Poll<Result<Option<Box<[u8]>>, HypercoreError>> {
+    ) -> Poll<Self::Output> {
         if !self.options.wait {
             return Poll::Ready(Ok(None));
         }
