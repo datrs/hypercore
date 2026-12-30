@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+### Removed
+
+
+
+## [0.17.1] - 2026-12-30
+
+### Added
+
+### Changed
+
 * **Breaking:** `Hypercore::get` and `Hypercore::get_with_options` return a `GetFuture`, an owned
   future that can be stored, raced or dropped to cancel the get, instead of being `async fn`s.
 
@@ -643,7 +653,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ```
 
 <!-- next-url -->
-[Unreleased]: https://github.com/datrs/hypercore/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/datrs/hypercore/compare/v0.17.1...HEAD
+[0.17.1]: https://github.com/datrs/hypercore/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/datrs/hypercore/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/datrs/hypercore/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/datrs/hypercore/compare/v0.14.0...v0.15.0
