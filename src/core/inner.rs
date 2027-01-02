@@ -68,19 +68,16 @@ fn new_header(
             }
         })));
     };
-    let signer = Verifier::new(&manifest.hash()?, &manifest)?.signer();
-    let key_pair = match (signer, key_pair) {
-        (None, None) => None,
-        (Some(signer), None) => Some(PartialKeypair {
-            public: signer,
+    let verifier = Verifier::new(&manifest.hash()?, &manifest)?;
+    let key_pair = match key_pair {
+        Some(key_pair) => {
+            verifier.index_of_sufficient_signer(&key_pair.public)?;
+            Some(key_pair)
+        }
+        None => verifier.only_signer().map(|public| PartialKeypair {
+            public,
             secret: None,
         }),
-        (Some(signer), Some(key_pair)) if key_pair.public == signer => Some(key_pair),
-        (_, Some(_)) => {
-            return Err(HypercoreError::BadArgument {
-                context: "The key pair is not the manifest's signer".to_string(),
-            });
-        }
     };
     Ok(Header::with_manifest(manifest, key_pair)?)
 }

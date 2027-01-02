@@ -2,6 +2,7 @@
 
 mod hash;
 mod key_pair;
+mod multisig;
 mod verifier;
 
 pub use hypercore_schema::{DEFAULT_NAMESPACE, Manifest, ManifestSigner, Prologue};
