@@ -21,7 +21,7 @@ use crate::{
 };
 use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
-use super::{AppendOutcome, GetOptions, HypercoreOptions, Info};
+use super::{AppendOutcome, HypercoreOptions, Info, WhenMissing};
 
 #[derive(Debug)]
 pub(crate) struct HypercoreInnerInner {
@@ -748,11 +748,17 @@ impl HypercoreInner {
         }
     }
 
-    pub(crate) fn get(&self, index: u64, options: GetOptions) -> GetFuture {
+    pub(crate) fn get(
+        &self,
+        index: u64,
+        when_missing: WhenMissing,
+        timeout: Option<std::time::Duration>,
+    ) -> GetFuture {
         GetFuture {
             inner: self.inner.clone(),
             index,
-            options,
+            when_missing,
+            timeout,
             byte_range_fut: None,
             byte_range: None,
             block_read_fut: None,
@@ -836,7 +842,8 @@ impl Future for CreateProofFuture {
                                 inner: this.inner.clone(),
                                 index,
                                 // CreateProofFuture serves local data only; never waits.
-                                options: GetOptions::offline(),
+                                when_missing: WhenMissing::ReturnNone,
+                                timeout: None,
                                 byte_range_fut: None,
                                 byte_range: None,
                                 block_read_fut: None,
@@ -870,7 +877,9 @@ impl Future for CreateProofFuture {
 pub(crate) struct GetFuture {
     inner: Arc<Mutex<HypercoreInnerInner>>,
     index: u64,
-    options: GetOptions,
+    when_missing: WhenMissing,
+    /// See [`GetOptions::timeout`](super::GetOptions::timeout).
+    timeout: Option<std::time::Duration>,
     // Phase 1: resolve byte range
     byte_range_fut: Option<ByteRangeFuture>,
     // Phase 2: read block from storage (only needed if block_store has no cached value)
@@ -879,7 +888,7 @@ pub(crate) struct GetFuture {
     // Replication: drive the background replicator while waiting for this block.
     background: BackgroundFuture,
     waiting: Option<async_broadcast::Receiver<crate::replication::events::Event>>,
-    /// Started on the first miss, from [`GetOptions::timeout`].
+    /// Started on the first miss, from `timeout`.
     timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// For saying who holds the block's request when the wait times out.
     block_requests_in_flight: BlockRequestsInFlight,
@@ -949,8 +958,8 @@ impl GetFuture {
         }
     }
 
-    /// The block is not in the local bitfield. Without `wait`, answer `None`; otherwise
-    /// ask replication for it and wait until it arrives or [`GetOptions::timeout`] elapses.
+    /// The block is not in the local bitfield. Answer `None`, or ask replication for it and
+    /// wait until it arrives or `timeout` elapses.
     ///
     /// Takes the guard `poll` checked the bitfield under, so a block landing between that
     /// check and subscribing to events can't be missed.
@@ -959,7 +968,7 @@ impl GetFuture {
         cx: &mut Context<'_>,
         inner: std::sync::MutexGuard<'_, HypercoreInnerInner>,
     ) -> Poll<Result<Option<Box<[u8]>>, HypercoreError>> {
-        if self.options.wait == Some(false) {
+        if self.when_missing == WhenMissing::ReturnNone {
             return Poll::Ready(Ok(None));
         }
         if self.waiting.is_none() {
@@ -971,7 +980,6 @@ impl GetFuture {
             inner.events.send_on_get(self.index);
             if self.timeout_sleep.is_none() {
                 self.timeout_sleep = self
-                    .options
                     .timeout
                     .map(|timeout| Box::pin(tokio::time::sleep(timeout)));
             }

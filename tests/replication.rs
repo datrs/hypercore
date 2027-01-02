@@ -342,7 +342,7 @@ async fn replicate_data_after_connect() {
     reader_rep.abort();
 }
 
-/// Without replication, `wait: false` returns `None` immediately for a missing block.
+/// Without replication, `GetOptions::offline` returns `None` immediately for a missing block.
 #[tokio::test]
 async fn get_offline_returns_none_without_replicator() {
     let (_, reader) = make_writer_reader(&[b"hello"]).await;

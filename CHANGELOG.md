@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * `Hypercore::with_get_offline`: another handle to the core whose gets read only what
   is stored locally unless their options say to wait, for what reads a core without options of its
-  own. JS `core.session({ wait: false })`. `GetOptions::wait` is an `Option<bool>` for it: `None`, the
+  own. JS `core.session({ wait: false })`.
+* **Breaking:** `GetOptions::when_missing`, an `Option<WhenMissing>`, replaces `GetOptions::wait`.
+  `WhenMissing::Wait` was `wait: true` and `WhenMissing::ReturnNone` was `wait: false`. `None`, the
   default, leaves it to the handle.
 * `GetOptions::without_waiting` is now `GetOptions::offline`.
 * `Hypercore::peer_block_counts`: how many blocks of a range each peer has, to show how far each is

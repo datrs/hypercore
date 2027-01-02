@@ -83,7 +83,7 @@ pub use crate::builder::CacheOptionsBuilder;
 pub use crate::{
     builder::HypercoreBuilder,
     common::{HypercoreError, Store},
-    core::{AppendOutcome, GetFuture, GetOptions, Hypercore, Info},
+    core::{AppendOutcome, GetFuture, GetOptions, Hypercore, Info, WhenMissing},
     crypto::{
         DEFAULT_NAMESPACE, Manifest, ManifestSigner, MultiSignature, PartialKeypair, Prologue,
         SignerProof, generate_signing_key, sign, verify,

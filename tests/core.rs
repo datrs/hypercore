@@ -106,7 +106,7 @@ async fn hypercore_make_read_only() -> Result<()> {
     Ok(())
 }
 
-/// `wait: false` reads only local data: a cleared block and one past the end are `None`
+/// `GetOptions::offline` reads only local data: a cleared block and one past the end are `None`
 /// straight away, where a plain `get` would wait for a peer to supply them.
 #[tokio::test]
 async fn get_offline_returns_none_for_missing_blocks() -> Result<()> {
@@ -131,7 +131,7 @@ async fn get_offline_returns_none_for_missing_blocks() -> Result<()> {
 /// came from still waits, and each sees what is appended through the other.
 #[tokio::test]
 async fn the_default_of_a_handle_is_for_gets_that_do_not_say_whether_to_wait() -> Result<()> {
-    use hypercore::HypercoreError;
+    use hypercore::{HypercoreError, WhenMissing};
     use std::time::Duration;
 
     let hypercore = HypercoreBuilder::new(Storage::new_memory().await?)
@@ -155,8 +155,11 @@ async fn the_default_of_a_handle_is_for_gets_that_do_not_say_whether_to_wait() -
     tokio::time::timeout(Duration::from_secs(5), reading).await??;
 
     let timeout = Some(Duration::from_millis(50));
-    for (handle, wait) in [(&hypercore, None), (&get_offline, Some(true))] {
-        let options = GetOptions { wait, timeout };
+    for (handle, when_missing) in [(&hypercore, None), (&get_offline, Some(WhenMissing::Wait))] {
+        let options = GetOptions {
+            when_missing,
+            timeout,
+        };
         let result = handle.get_with_options(1, options).await;
         assert!(matches!(result, Err(HypercoreError::Timeout { .. })));
     }
