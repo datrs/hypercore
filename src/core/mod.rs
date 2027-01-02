@@ -1,7 +1,7 @@
 //! Hypercore's main abstraction. Exposes an append-only, secure log structure.
 pub(crate) mod inner;
 
-use std::pin::Pin;
+use std::{num::NonZeroU64, ops::Range, pin::Pin};
 
 use tracing::instrument;
 
@@ -10,9 +10,11 @@ use crate::common::cache::CacheOptions;
 use crate::{
     common::{BitfieldUpdate, HypercoreError},
     core::inner::HypercoreInnerInner,
-    crypto::{Manifest, PartialKeypair},
+    crypto::{Manifest, MultiSignature, PartialKeypair, Patch, SignerProof, Verifier},
     storage::Storage,
 };
+use compact_encoding::CompactEncoding;
+use ed25519_dalek::SigningKey;
 use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
 pub(crate) use inner::HypercoreInner;
@@ -47,15 +49,20 @@ macro_rules! ininner {
     };
 }
 
+/// Where the signature of an append comes from.
+enum Signing<'a> {
+    Given(&'a MultiSignature),
+    With(Box<SigningKey>),
+}
+
 /// Hypercore is an append-only log structure.
 ///
 /// This is a handle: clones share one core.
 #[derive(Debug, Clone)]
 pub struct Hypercore {
     pub(crate) inner: HypercoreInner,
-    /// Of this handle, not of the core: whether a get that does not set [`GetOptions::wait`] is
-    /// [offline](GetOptions::offline).
-    get_offline_by_default: bool,
+    /// Of this handle, not of the core: for gets that do not set [`GetOptions::when_missing`].
+    when_missing: WhenMissing,
 }
 
 /// Response from append, matches that of the Javascript result
@@ -67,23 +74,29 @@ pub struct AppendOutcome {
     pub byte_length: u64,
 }
 
+/// What a get does if the block is not stored locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenMissing {
+    /// Ask peers for the block and wait for it, including one past the verified length (then we
+    /// wait for a peer to upgrade us first). This waits even while no peer is replicating the core
+    /// yet, for one to connect, exactly like Javascript.
+    Wait,
+    /// Resolve `Ok(None)` at once, and request nothing from peers. Javascript's `wait: false`.
+    ReturnNone,
+}
+
 /// Options for [`Hypercore::get_with_options`], matching Javascript's `core.get(index, opts)`.
 #[derive(Debug, Clone, Default)]
 pub struct GetOptions {
-    /// Wait for a block that is not stored locally, including one past the verified length
-    /// (then we wait for a peer to upgrade us first). This waits even while no peer is
-    /// replicating the core yet, for one to connect, exactly like Javascript.
+    /// What to do if the block is not stored locally.
     ///
-    /// When `false`, a missing block resolves `Ok(None)` at once and nothing is requested from
-    /// peers.
-    ///
-    /// `None` (the default) is the default of the handle: to wait, unless it is from
+    /// `None` (the default) leaves it to the handle: [`WhenMissing::Wait`], unless it is from
     /// [`Hypercore::with_get_offline`].
-    pub wait: Option<bool>,
+    pub when_missing: Option<WhenMissing>,
     /// Give up waiting after this long and return [`HypercoreError::Timeout`].
     ///
-    /// `None` (the default) waits indefinitely: `wait: true` with no timeout on a block no
-    /// peer ever supplies really does block forever, like Javascript's plain `core.get(index)`.
+    /// `None` (the default) waits indefinitely: waiting with no timeout for a block no peer ever
+    /// supplies really does block forever, like Javascript's plain `core.get(index)`.
     pub timeout: Option<std::time::Duration>,
 }
 
@@ -92,7 +105,7 @@ impl GetOptions {
     /// Javascript's `core.get(index, { wait: false })`.
     pub fn offline() -> Self {
         Self {
-            wait: Some(false),
+            when_missing: Some(WhenMissing::ReturnNone),
             timeout: None,
         }
     }
@@ -101,7 +114,7 @@ impl GetOptions {
     /// wait at all is left to the handle, as in Javascript's `core.get(index, { timeout })`.
     pub fn with_timeout(timeout: std::time::Duration) -> Self {
         Self {
-            wait: None,
+            when_missing: None,
             timeout: Some(timeout),
         }
     }
@@ -154,20 +167,20 @@ impl Hypercore {
     ) -> Result<Hypercore, HypercoreError> {
         Ok(Hypercore {
             inner: HypercoreInner::new(storage, options).await?,
-            get_offline_by_default: false,
+            when_missing: WhenMissing::Wait,
         })
     }
 
     /// Another handle to this core, whose gets, and those of its clones, read only what is stored
-    /// locally unless [`GetOptions::wait`] says otherwise. For what reads a core without options of
-    /// its own, such as a tree. Javascript's `core.session({ wait: false })`.
+    /// locally unless [`GetOptions::when_missing`] says otherwise. For what reads a core without
+    /// options of its own, such as a tree. Javascript's `core.session({ wait: false })`.
     ///
     /// Only gets differ. As in Javascript, [`Hypercore::download`] and [`Hypercore::update`] still
     /// ask peers.
     pub fn with_get_offline(&self) -> Hypercore {
         Hypercore {
             inner: self.inner.clone(),
-            get_offline_by_default: true,
+            when_missing: WhenMissing::ReturnNone,
         }
     }
 
@@ -188,35 +201,152 @@ impl Hypercore {
         &self,
         batch: B,
     ) -> Result<AppendOutcome, HypercoreError> {
+        self.append_batch_signed(batch.as_ref(), None).await
+    }
+
+    /// Appends `batch` to a core that needs the signatures of several signers, which each made
+    /// theirs with [`Hypercore::sign_for`]. JS `core.append(blocks, { signature })`.
+    ///
+    /// This core needs no key pair. Nothing is stored unless the signature is that of a quorum for
+    /// exactly this core with `batch` appended.
+    #[instrument(err, skip_all, fields(batch_len = batch.as_ref().len()))]
+    pub async fn append_batch_with_signature<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &self,
+        batch: B,
+        signature: &MultiSignature,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        self.append_batch_signed(batch.as_ref(), Some(signature))
+            .await
+    }
+
+    /// Signs the first `length` blocks of this core for another core, whose manifest names several
+    /// signers of which `signing_key` is one.
+    ///
+    /// Each signer keeps a core of its own with the same blocks, on the same fork, and signs the
+    /// length that the shared core is to have. [`MultiSignature::assemble`] then combines the proofs
+    /// of a quorum for [`Hypercore::append_batch_with_signature`]. Signers that are not equally far
+    /// can sign different lengths, if the manifest allows it: see [`Hypercore::patch_proof`].
+    ///
+    /// # Warning
+    ///
+    /// The signature says that the signer agrees to every one of these blocks, and it can not be
+    /// taken back. Never sign different blocks for the same shared core, length and fork, for
+    /// example from two cores. If a quorum does, both versions of the shared core are valid and its
+    /// peers can end up with different ones. This is not checked.
+    ///
+    /// # Errors
+    ///
+    /// [`HypercoreError::BadArgument`] if this core has fewer than `length` blocks or `signing_key`
+    /// is not one of the signers.
+    #[instrument(err, skip(self, shared_core_manifest, signing_key))]
+    pub async fn sign_for(
+        &self,
+        shared_core_manifest: &Manifest,
+        signing_key: &SigningKey,
+        length: u64,
+    ) -> Result<SignerProof, HypercoreError> {
+        let verifier = Verifier::new(&shared_core_manifest.hash()?, shared_core_manifest)?;
+        // The tree must not be truncated while its nodes are read.
+        let apply_lock = ininner!(self).apply_lock.clone();
+        let _applying = apply_lock.lock().await;
+        let tree = self.inner.tree_truncated_to(length).await?;
+        verifier.sign_as_one_of_quorum(signing_key, &tree)
+    }
+
+    /// Makes a signer's `proof` of more blocks than the shared core is to have count for that core.
+    /// JS `multisig.partialSignature`.
+    ///
+    /// `unshared_blocks` are those that were signed but will not be in the shared core: from its new
+    /// length to the length given to [`Hypercore::sign_for`]. This core must have the signed blocks,
+    /// or at least their tree, but needs no key. So the signers can sign as they go, and whoever
+    /// assembles a signature picks the length, at most the one that a quorum has signed.
+    ///
+    /// Only for a manifest with [`allow_patch`](Manifest::allow_patch). Otherwise all signers must
+    /// sign the same length, and a patch is ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`HypercoreError::BadArgument`] if this core does not have the `unshared_blocks`, or if they
+    /// end before they start.
+    #[instrument(err, skip(self, proof))]
+    pub async fn patch_proof(
+        &self,
+        proof: SignerProof,
+        unshared_blocks: Range<u64>,
+    ) -> Result<SignerProof, HypercoreError> {
+        let Range { start, end } = unshared_blocks;
+        let length = end
+            .checked_sub(start)
+            .filter(|_| end <= self.info().length)
+            .ok_or_else(|| HypercoreError::BadArgument {
+                context: format!("The core has no blocks {start}..{end}"),
+            })?;
+        let Some(length) = NonZeroU64::new(length) else {
+            return Ok(SignerProof {
+                patch: None,
+                ..proof
+            });
+        };
+        let upgrade = RequestUpgrade {
+            start,
+            length: length.get(),
+        };
+        let nodes = (self.create_proof(None, None, None, Some(upgrade)).await?)
+            .and_then(|proof| proof.upgrade)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: format!("Could not read the tree of blocks {start}..{end}"),
+            })?
+            .nodes;
+        Ok(SignerProof {
+            patch: Some(Patch { length, nodes }),
+            ..proof
+        })
+    }
+
+    /// Appends `batch` with the given `signature`, or else signed with the core's own key pair.
+    async fn append_batch_signed<A: AsRef<[u8]>>(
+        &self,
+        batch: &[A],
+        signature: Option<&MultiSignature>,
+    ) -> Result<AppendOutcome, HypercoreError> {
         // Another change made before this one is committed would write to the same places.
         let apply_lock = ininner!(self).apply_lock.clone();
         let _applying = apply_lock.lock().await;
 
-        let (Some(secret_key), Some(verifier)) = (
-            self.inner.key_pair().and_then(|key_pair| key_pair.secret),
-            ininner!(self).verifier.clone(),
-        ) else {
-            return Err(HypercoreError::NotWritable);
+        let secret_key = self.inner.key_pair().and_then(|key_pair| key_pair.secret);
+        let signing = match (signature, secret_key) {
+            (Some(signature), _) => Signing::Given(signature),
+            (None, Some(secret_key)) => Signing::With(Box::new(secret_key)),
+            (None, None) => return Err(HypercoreError::NotWritable),
+        };
+        let Some(verifier) = ininner!(self).verifier.clone() else {
+            return Err(HypercoreError::InvalidOperation {
+                context: "The core's manifest is not known yet".to_string(),
+            });
         };
 
-        if batch.as_ref().is_empty() {
+        if batch.is_empty() {
             return Ok(self.inner.append_outcome());
         }
 
         // Create a changeset for the tree
         let mut changeset = ininner!(self).tree.changeset();
         let mut batch_length: usize = 0;
-        for data in batch.as_ref().iter() {
+        for data in batch {
             batch_length += changeset.append(data.as_ref());
         }
-        changeset.hash_and_sign(&verifier, &secret_key)?;
+        match signing {
+            Signing::Given(signature) => {
+                changeset.verify_and_set_signature(&signature.to_encoded_bytes()?, &verifier)?;
+            }
+            Signing::With(secret_key) => changeset.hash_and_sign(&verifier, &secret_key)?,
+        }
 
         // Write the received data to the block store
         let byte_length = ininner!(self).tree.byte_length;
-        let info =
-            ininner!(self)
-                .block_store
-                .append_batch(batch.as_ref(), batch_length, byte_length);
+        let info = ininner!(self)
+            .block_store
+            .append_batch(batch, batch_length, byte_length);
         { ininner!(self).storage.flush_info(info) }.await?;
 
         // Append the changeset to the Oplog
@@ -306,17 +436,24 @@ impl Hypercore {
     /// Read the block at `index` (Javascript's `core.get(index, opts)`).
     ///
     /// Resolves `Ok(Some(block))` once the block is stored locally. `Ok(None)` only happens
-    /// for a get that does not [wait](GetOptions::wait), for a block that is not stored locally.
+    /// for a get that does not [wait](WhenMissing::Wait), for a block that is not stored locally.
     /// [`HypercoreError::Timeout`] means [`GetOptions::timeout`] elapsed first.
     ///
     /// Replication must be driven by someone for a waiting get to finish: a spawned
     /// [`Replicator`](crate::replication::Replicator) or channel future, or one attached with
     /// [`Hypercore::attach_replicator`], which this future then drives while it waits.
     #[instrument]
-    pub fn get_with_options(&self, index: u64, mut options: GetOptions) -> GetFuture {
-        options.wait.get_or_insert(!self.get_offline_by_default);
+    pub fn get_with_options(
+        &self,
+        index: u64,
+        GetOptions {
+            when_missing,
+            timeout,
+        }: GetOptions,
+    ) -> GetFuture {
+        let when_missing = when_missing.unwrap_or(self.when_missing);
         GetFuture {
-            get_block: self.inner.get(index, options),
+            get_block: self.inner.get(index, when_missing, timeout),
         }
     }
 

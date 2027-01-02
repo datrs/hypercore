@@ -92,15 +92,49 @@ impl MerkleTreeChangeset {
         }
     }
 
+    /// Extends the tree to `length` blocks with the nodes it lacks for that, which `next_node` gives
+    /// by index, in the order they are needed.
+    pub(crate) fn grow_to(
+        &mut self,
+        length: u64,
+        mut next_node: impl FnMut(u64) -> Result<Node, HypercoreError>,
+    ) -> Result<(), HypercoreError> {
+        let mut grow: bool = !self.roots.is_empty();
+        let mut i: usize = 0;
+        let to: u64 = 2 * length;
+        let mut iter = flat_tree::Iterator::new(0);
+        while iter.full_root(to) {
+            if i < self.roots.len() && self.roots[i].index == iter.index() {
+                i += 1;
+                iter.next_tree();
+                continue;
+            }
+            if grow {
+                grow = false;
+                let root_index = iter.index();
+                if i < self.roots.len() {
+                    iter.seek(self.roots[self.roots.len() - 1].index);
+                    while iter.index() != root_index {
+                        self.append_root(next_node(iter.sibling())?, &mut iter);
+                    }
+                    iter.next_tree();
+                    continue;
+                }
+            }
+            self.append_root(next_node(iter.index())?, &mut iter);
+            iter.next_tree();
+        }
+        Ok(())
+    }
+
     /// Hashes and signs the changeset
     pub(crate) fn hash_and_sign(
         &mut self,
         verifier: &Verifier,
         signing_key: &SigningKey,
     ) -> Result<(), HypercoreError> {
-        let hash = self.hash();
-        self.signature = Some(verifier.sign(signing_key, &hash, self.length, self.fork)?);
-        self.hash = Some(hash);
+        self.signature = Some(verifier.sign(signing_key, self)?);
+        self.hash = Some(self.hash());
         Ok(())
     }
 
@@ -110,9 +144,8 @@ impl MerkleTreeChangeset {
         signature: &[u8],
         verifier: &Verifier,
     ) -> Result<(), HypercoreError> {
-        let hash = self.hash();
-        verifier.verify(signature, &hash, self.length, self.fork)?;
-        self.hash = Some(hash);
+        verifier.verify(signature, self)?;
+        self.hash = Some(self.hash());
         self.signature = Some(signature.into());
         Ok(())
     }

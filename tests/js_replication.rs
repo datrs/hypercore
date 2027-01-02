@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hypercore::{
-    Hypercore, HypercoreBuilder, Manifest, PartialKeypair, Prologue, Storage, generate_signing_key,
+    Hypercore, HypercoreBuilder, Manifest, MultiSignature, PartialKeypair, Prologue, Storage,
+    generate_signing_key,
 };
 use hypercore_handshake::{
     Cipher, CipherTrait,
@@ -582,18 +583,19 @@ async fn a_rust_writer_notices_a_js_reader_going_away() -> Result<()> {
     Ok(())
 }
 
-/// A Rust reader with only the key of a hypercore 11 core gets the manifest from its JS writer, and
-/// passes it on to a JS reader that has only the key too.
-#[tokio::test]
-async fn a_js_11_writer_replicates_by_key_through_rust_to_a_js_11_reader() -> Result<()> {
-    let written = blocks(10, 64);
-    let mut js_writer = JsPeer::writer_11().await?;
-    js_writer.append(&written).await?;
+/// A Rust reader with only the key of `js_writer`'s hypercore 11 core, which holds `written`, gets
+/// the manifest from it, and passes it on to a JS reader that has only the key too. Returns that
+/// manifest.
+async fn js_11_writer_through_rust_to_js_11_reader(
+    mut js_writer: JsPeer,
+    written: &[Vec<u8>],
+) -> Result<Manifest> {
+    let length = written.len() as u64;
     let key = js_writer.key().await?;
     let replica = rust_reader(key).await?;
     assert!(replica.manifest().is_none());
     connect_rust(&mut js_writer, &replica, Initiator::Js, Driving::Attached).await?;
-    assert_eq!(rust_blocks(&replica, 0, 10).await?, written);
+    assert_eq!(rust_blocks(&replica, 0, length).await?, written);
     let manifest = replica.manifest().context("the manifest was not learned")?;
     assert_eq!(manifest.hash()?, key);
     js_writer.disconnect().await?;
@@ -602,9 +604,196 @@ async fn a_js_11_writer_replicates_by_key_through_rust_to_a_js_11_reader() -> Re
     let mut js_reader = JsPeer::reader_11(&key).await?;
     let _serving =
         connect_rust(&mut js_reader, &replica, Initiator::Rust, Driving::Spawned).await?;
-    assert_eq!(js_reader.update_and_length().await?, 10);
-    assert_eq!(js_reader.blocks(0, 10).await?, written);
-    js_reader.stop().await
+    assert_eq!(js_reader.update_and_length().await?, length);
+    assert_eq!(js_reader.blocks(0, length).await?, written);
+    js_reader.stop().await?;
+    Ok(manifest)
+}
+
+#[tokio::test]
+async fn a_js_11_writer_replicates_by_key_through_rust_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(10, 64);
+    let mut js_writer = JsPeer::writer_11().await?;
+    js_writer.append(&written).await?;
+    let manifest = js_11_writer_through_rust_to_js_11_reader(js_writer, &written).await?;
+    assert_eq!(manifest.version, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_version_3_manifest_replicates_by_key_through_rust_to_a_js_11_reader() -> Result<()> {
+    let new_core = "((keyPair) => new Hypercore(storage, {
+  keyPair,
+  manifest: {
+    version: 3,
+    signers: [{ publicKey: keyPair.publicKey }],
+    linked: [Buffer.alloc(32, 9)],
+    userData: Buffer.from('hello')
+  }
+}))(require('hypercore-crypto').keyPair())";
+    let written = blocks(10, 64);
+    let mut js_writer = JsPeer::start(HYPERCORE_11, new_core).await?;
+    js_writer.append(&written).await?;
+    let manifest = js_11_writer_through_rust_to_js_11_reader(js_writer, &written).await?;
+    assert_eq!(manifest.version, 3);
+    assert_eq!(manifest.linked, Some(vec![[9; 32]]));
+    assert_eq!(manifest.user_data.as_deref(), Some(&b"hello"[..]));
+    Ok(())
+}
+
+/// An empty JS hypercore 11 core that two of three signers must sign. `manifest_options` go in its
+/// manifest, as JS. `appendSignedBy` in its REPL appends blocks with the signatures of the signers with the
+/// given indices, the first of which has also signed `unshared` blocks after them.
+async fn js_11_two_of_three_writer(manifest_options: &str) -> Result<JsPeer> {
+    let new_core = "((keyPairs) => {
+  globalThis.keyPairs = keyPairs;
+  const signers = keyPairs.map(({ publicKey }) => ({ publicKey }));
+  return new Hypercore(storage, { manifest: { quorum: 2, signers, ...options } });
+})([1, 2, 3].map(() => require('hypercore-crypto').keyPair()))"
+        .replace("...options", manifest_options);
+    let mut js = JsPeer::start(HYPERCORE_11, &new_core).await?;
+    js.text(
+        "const { assemble, partialSignature } = require('hypercore-v11/lib/multisig');
+globalThis.appendSignedBy = async (signers, blocks, unshared = []) => {
+  const draft = core.session({ name: 'draft' });
+  const sign = (signer) => {
+    const signature = core.core.verifier.sign(draft.state.createTreeBatch(), keyPairs[signer]);
+    return partialSignature({ state: draft.state }, signer, blocks.length, draft.length, signature);
+  };
+  await draft.append(blocks);
+  const proofs = await Promise.all(signers.slice(1).map(sign));
+  await draft.append(unshared);
+  const signature = assemble([await sign(signers[0]), ...proofs]);
+  await core.append(blocks, { signature });
+  await draft.close();
+};
+output('')",
+    )
+    .await?;
+    Ok(js)
+}
+
+/// `blocks` as a JS expression.
+fn js_blocks(blocks: &[Vec<u8>]) -> String {
+    let blocks: Vec<String> = blocks
+        .iter()
+        .map(|block| {
+            let hex = data_encoding::HEXLOWER.encode(block);
+            format!("Buffer.from('{hex}', 'hex')")
+        })
+        .collect();
+    format!("[{}]", blocks.join(", "))
+}
+
+/// Whichever two sign, and a third signature is no problem.
+#[tokio::test]
+async fn a_js_11_core_with_a_quorum_replicates_by_key_through_rust_to_a_js_11_reader() -> Result<()>
+{
+    let written = blocks(6, 64);
+    for signers in ["[0, 1]", "[2, 0]", "[1, 2, 0]"] {
+        let mut js_writer = js_11_two_of_three_writer("").await?;
+        let js_written = js_blocks(&written);
+        js_writer
+            .text(&format!(
+                "await appendSignedBy({signers}, {js_written}); output('')"
+            ))
+            .await?;
+        let manifest = js_11_writer_through_rust_to_js_11_reader(js_writer, &written).await?;
+        assert_eq!((manifest.quorum, manifest.signers.len()), (2, 3));
+    }
+    Ok(())
+}
+
+/// One of the signers was further than the core when it signed.
+#[tokio::test]
+async fn a_js_11_core_signed_at_different_lengths_replicates_through_rust_to_a_js_11_reader()
+-> Result<()> {
+    let written = blocks(8, 64);
+    let (shared, unshared) = written.split_at(5);
+    let mut js_writer = js_11_two_of_three_writer("allowPatch: true").await?;
+    js_writer
+        .text(&format!(
+            "await appendSignedBy([2, 0], {}, {}); output('')",
+            js_blocks(shared),
+            js_blocks(unshared)
+        ))
+        .await?;
+    js_11_writer_through_rust_to_js_11_reader(js_writer, shared).await?;
+    Ok(())
+}
+
+/// A Rust writer that is one of three signers, any of which may sign alone, is not the first one,
+/// so JS has to find its signature by index.
+#[tokio::test]
+async fn a_rust_writer_that_is_one_of_several_signers_replicates_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let signing_keys = [(); 3].map(|()| generate_signing_key());
+    let public = signing_keys[1].verifying_key();
+    let manifest = Manifest {
+        signers: signing_keys
+            .iter()
+            .flat_map(|key| Manifest::default_signer(key.verifying_key().to_bytes()).signers)
+            .collect(),
+        ..Manifest::default_signer([0; 32])
+    };
+    let writer = HypercoreBuilder::new(Storage::new_memory().await?)
+        .manifest(manifest)
+        .key_pair(PartialKeypair {
+            public,
+            secret: Some(signing_keys[1].clone()),
+        })
+        .build()
+        .await?;
+    for block in &written {
+        writer.append(block).await?;
+    }
+    let mut js = JsPeer::reader_11(&writer.key()).await?;
+    let _serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js.update_and_length().await?, 5);
+    assert_eq!(js.blocks(0, 5).await?, written);
+    js.stop().await
+}
+
+/// Two of three signers sign in Rust, for a core that none of them could append to alone. If the
+/// manifest allows it, one of them has signed more blocks than the core gets.
+#[tokio::test]
+async fn a_rust_core_signed_by_a_quorum_replicates_by_key_to_a_js_11_reader() -> Result<()> {
+    let signed = blocks(8, 32);
+    let written = signed[..5].to_vec();
+    let signing_keys = [(); 3].map(|()| generate_signing_key());
+    let own_core = rust_writer(&signed).await?;
+    for (allow_patch, signed_length) in [(false, 5), (true, 8)] {
+        let manifest = Manifest {
+            quorum: 2,
+            allow_patch,
+            signers: signing_keys
+                .iter()
+                .flat_map(|key| Manifest::default_signer(key.verifying_key().to_bytes()).signers)
+                .collect(),
+            ..Manifest::default_signer([0; 32])
+        };
+        let shared = HypercoreBuilder::new(Storage::new_memory().await?)
+            .manifest(manifest.clone())
+            .build()
+            .await?;
+        let proof = own_core
+            .sign_for(&manifest, &signing_keys[2], signed_length)
+            .await?;
+        let proofs = vec![
+            own_core.patch_proof(proof, 5..signed_length).await?,
+            own_core.sign_for(&manifest, &signing_keys[1], 5).await?,
+        ];
+        shared
+            .append_batch_with_signature(&written, &MultiSignature::assemble(proofs))
+            .await?;
+
+        let mut js = JsPeer::reader_11(&shared.key()).await?;
+        let _serving = connect_rust(&mut js, &shared, Initiator::Js, Driving::Spawned).await?;
+        assert_eq!(js.update_and_length().await?, 5);
+        assert_eq!(js.blocks(0, 5).await?, written);
+        js.stop().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

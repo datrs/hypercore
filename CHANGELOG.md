@@ -13,23 +13,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * `Hypercore::with_get_offline`: another handle to the core whose gets read only what
   is stored locally unless their options say to wait, for what reads a core without options of its
-  own. JS `core.session({ wait: false })`. `GetOptions::wait` is an `Option<bool>` for it: `None`, the
+  own. JS `core.session({ wait: false })`.
+* **Breaking:** `GetOptions::when_missing`, an `Option<WhenMissing>`, replaces `GetOptions::wait`.
+  `WhenMissing::Wait` was `wait: true` and `WhenMissing::ReturnNone` was `wait: false`. `None`, the
   default, leaves it to the handle.
 * `GetOptions::without_waiting` is now `GetOptions::offline`.
 * `Hypercore::peer_block_counts`: how many blocks of a range each peer has, to show how far each is
   with a download.
 * Hypercore 11 manifests, public: `Manifest`, `ManifestSigner`, `Prologue` and
   `DEFAULT_NAMESPACE`. `Manifest` encodes and decodes every manifest version JS hypercore 11 does
-  (0, 1 and 2, with multiple signers, `allow_patch`, `prologue`, `linked` and `user_data`), and
+  (0 to 3, with multiple signers, `allow_patch`, `prologue`, `linked` and `user_data`), and
   `Manifest::hash` is JS's `manifestHash`, the key of a non-compat core. `Manifest::default_signer`
   is the version 1 manifest JS hypercore 11 and corestore 7 give a core with one signer. A
   manifest its version cannot encode is an error, where JS would silently drop the fields. Checked
   against JS hypercore 11.42.0 in `tests/js_manifest.rs`.
 * `HypercoreBuilder::manifest` makes a core whose key is its manifest's hash, as JS hypercore 11
   and corestore 7 do by default. It signs and verifies as JS does, checked byte for byte against
-  JS hypercore 11.42.0. Given a manifest and no key pair, the core is a read-only replica. One
-  signer, a prologue, or both: multiple signers, `allow_patch` and version 0 manifests are errors.
-  Without a manifest, cores are compat as before.
+  JS hypercore 11.42.0. Given a manifest and no key pair, the core is a read-only replica.
+  Version 0 manifests are errors. Without a manifest, cores are compat as before.
+* Cores with several signers, of which a quorum must sign: they are verified and replicated as in JS
+  hypercore 11. With a quorum of 1, any one of them can append. For a larger one each signer signs
+  the length the core is to have with `Hypercore::sign_for`, on a core of its own with the same
+  blocks. `MultiSignature::assemble` combines the resulting `SignerProof`s, and
+  `Hypercore::append_batch_with_signature` checks the signature and appends. The signatures are the
+  same bytes as in JS, so JS and Rust signers can sign together.
+* Manifests with `allow_patch`, whose signers may have signed different lengths. `Hypercore::patch_proof`
+  (JS `multisig.partialSignature`) makes a signature of more blocks count for a shorter shared core.
 * Prologues, as in JS hypercore 11: a core's first blocks verified by their tree hash in the
   manifest, without a signature. A manifest with a prologue and no signer makes a core no one can
   change, whose key follows from its contents alone. `Hypercore::copy_prologue` (JS

@@ -25,7 +25,7 @@ ed25519-dalek = { version = "3", features = ["rand_core"] }
 getrandom = { version = "0.4", features = ["wasm_js"] }
 thiserror = "2"
 tracing = "0.1"
-compact-encoding = "2"
+compact-encoding = "2.3.1"
 flat-tree = "6"
 merkle-tree-stream =  "0.12"
 pretty-hash = "0.4"
@@ -95,3 +95,7 @@ harness = false
 [[bench]]
 name = "disk"
 harness = false
+
+# Unreleased: version 3 manifests. Needs hypercore_schema 0.4.1.
+[patch.crates-io]
+hypercore_schema = { path = "../schema" }

@@ -11,8 +11,8 @@ use anyhow::Result;
 use compact_encoding::CompactEncoding;
 use data_encoding::HEXLOWER;
 use hypercore::{
-    DEFAULT_NAMESPACE, Hypercore, HypercoreBuilder, Manifest, ManifestSigner, PartialKeypair,
-    Prologue, SigningKey, Storage,
+    DEFAULT_NAMESPACE, Hypercore, HypercoreBuilder, Manifest, ManifestSigner, MultiSignature,
+    PartialKeypair, Prologue, SigningKey, Storage,
 };
 use hypercore_schema::RequestUpgrade;
 use rusty_nodejs_repl::{Config, Repl};
@@ -81,8 +81,8 @@ fn signer(byte: u8) -> ManifestSigner {
     }
 }
 
-/// One manifest of every shape the encoding has: each version 0 type, and version 1 and 2 with
-/// and without each optional field.
+/// One manifest of every shape the encoding has: each version 0 type, and versions 1 to 3 with
+/// and without optional fields.
 fn manifests() -> Vec<Manifest> {
     let single = Manifest::default_signer([1; 32]);
     let multiple = Manifest {
@@ -135,13 +135,23 @@ fn manifests() -> Vec<Manifest> {
             prologue,
             linked: Some(vec![[9; 32], [10; 32]]),
             user_data: Some(b"hello".to_vec()),
-            ..multiple
+            ..multiple.clone()
         },
         Manifest {
             version: 2,
             linked: Some(vec![]),
             user_data: Some(vec![]),
+            ..single.clone()
+        },
+        Manifest {
+            version: 3,
             ..single
+        },
+        Manifest {
+            version: 3,
+            linked: Some(vec![[9; 32], [10; 32]]),
+            user_data: Some(b"hello".to_vec()),
+            ..multiple
         },
     ]
 }
@@ -235,12 +245,17 @@ async fn cores_sign_as_in_js() -> Result<()> {
         user_data: Some(b"hello".to_vec()),
         ..Manifest::default_signer(public_key)
     };
+    let version_3 = Manifest {
+        version: 3,
+        ..linked.clone()
+    };
     let mut repl = start_js().await?;
     for manifest in [
         None,
         Some(Manifest::default_signer(public_key)),
         Some(own_namespace),
         Some(linked),
+        Some(version_3),
     ] {
         let mut builder =
             HypercoreBuilder::new(Storage::new_memory().await?).key_pair(key_pair.clone());
@@ -278,5 +293,75 @@ async fn cores_sign_as_in_js() -> Result<()> {
         }
         repl.run("await core.close();").await?;
     }
+    Ok(())
+}
+
+/// Signers each sign for a shared core from a core of their own, and get the same signatures, and
+/// the same assembled one, as in JS. So some of the signers can use JS and others Rust.
+///
+/// One signs 7 blocks and the other 6, for a shared core of 4. Their patches have a node in common,
+/// which is in the signature once.
+#[tokio::test]
+async fn signers_sign_for_a_shared_core_as_in_js() -> Result<()> {
+    let signing_keys = [1, 2, 3].map(|byte| SigningKey::from_bytes(&[byte; 32]));
+    let manifest = Manifest {
+        quorum: 2,
+        allow_patch: true,
+        signers: signing_keys
+            .iter()
+            .flat_map(|key| Manifest::default_signer(key.verifying_key().to_bytes()).signers)
+            .collect(),
+        ..Manifest::default_signer([0; 32])
+    };
+    let mut repl = start_js().await?;
+    let js_storage = TempDir::new()?;
+    repl.run(format!(
+        "multisig = require('hypercore-v11/lib/multisig');
+shared = new Hypercore({:?}, {{ manifest: {} }});
+await shared.ready();
+own = shared.session({{ name: 'own' }});
+proofs = [];",
+        js_storage.path().display().to_string(),
+        to_js(&manifest)
+    ))
+    .await?;
+
+    let mut proofs = vec![];
+    let own_core = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    for (signer, signing_key, signed_length) in [(2, &signing_keys[2], 6), (0, &signing_keys[0], 7)]
+    {
+        while own_core.info().length < signed_length {
+            own_core.append(b"block").await?;
+            repl.run("await own.append(Buffer.from('block'));").await?;
+        }
+        let proof = own_core
+            .sign_for(&manifest, signing_key, signed_length)
+            .await?;
+        let proof = own_core.patch_proof(proof, 4..signed_length).await?;
+        assert_eq!(proof.signer, signer);
+        let js_signature = repl
+            .str_run(format!(
+                "signature = shared.core.verifier.sign(own.state.createTreeBatch(), {{ publicKey: hex('{}'), secretKey: hex('{}') }});
+proofs.push(await multisig.partialSignature({{ state: own.state }}, {signer}, 4, own.length, signature));
+output(signature.toString('hex'))",
+                HEXLOWER.encode(signing_key.verifying_key().as_bytes()),
+                HEXLOWER.encode(&signing_key.to_keypair_bytes()),
+            ))
+            .await?;
+        assert_eq!(HEXLOWER.encode(&proof.signature), js_signature);
+        proofs.push(proof);
+    }
+    let js_assembled = repl
+        .str_run("output(multisig.assemble(proofs).toString('hex'))")
+        .await?;
+    let node_counts: Vec<usize> = (proofs.iter())
+        .map(|proof| proof.patch.as_ref().map_or(0, |patch| patch.nodes.len()))
+        .collect();
+    assert_eq!(node_counts, [1, 2]);
+    let assembled = MultiSignature::assemble(proofs).to_encoded_bytes()?;
+    assert_eq!(HEXLOWER.encode(&assembled), js_assembled);
+    repl.run("await own.close(); await shared.close();").await?;
     Ok(())
 }

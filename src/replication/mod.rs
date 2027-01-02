@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
@@ -33,6 +33,7 @@ use crate::{
     core::inner::{
         CreateProofFuture, HypercoreInner, MissingNodesFuture, VerifyAndApplyProofFuture,
     },
+    crypto::Manifest,
 };
 use hypercore_schema::{RequestBlock, RequestSeek, RequestUpgrade};
 
@@ -285,6 +286,50 @@ impl Default for PeerState {
     }
 }
 
+// ── PendingReply ───────────────────────────────────────────────────────────────
+
+/// The reply to a peer's [`Request`], while its proof is being made.
+struct PendingReply {
+    request_id: u64,
+    fork: u64,
+    /// The core's manifest, if the peer asked for it and needs it.
+    manifest: Option<Box<Manifest>>,
+    proof: CreateProofFuture,
+}
+
+impl PendingReply {
+    fn new(request: Request, inner: &HypercoreInner) -> Self {
+        Self {
+            request_id: request.id,
+            fork: request.fork,
+            manifest: (request.manifest)
+                .then(|| inner.manifest_needed_by_peers())
+                .flatten()
+                .map(Box::new),
+            proof: inner.create_proof(request.block, request.hash, request.seek, request.upgrade),
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Message, HypercoreError>> {
+        let Some(proof) = ready!(Pin::new(&mut self.proof).poll(cx))? else {
+            // We can't serve it (say, a block we no longer have). Say so, as JS does, so the peer
+            // asks someone else instead of waiting on us.
+            return Poll::Ready(Ok(Message::NoData(NoData {
+                request: self.request_id,
+            })));
+        };
+        Poll::Ready(Ok(Message::Data(Data {
+            request: self.request_id,
+            fork: self.fork,
+            hash: proof.hash,
+            block: proof.block,
+            seek: proof.seek,
+            upgrade: proof.upgrade,
+            manifest: self.manifest.take(),
+        })))
+    }
+}
+
 // ── ChannelState ───────────────────────────────────────────────────────────────
 
 struct ChannelState {
@@ -303,17 +348,10 @@ struct ChannelState {
     incoming_data: VecDeque<Data>,
 
     // Incoming Request → create_proof
-    pending_create_proof: Option<CreateProofFuture>,
-    pending_create_proof_id: u64,
-    pending_create_proof_fork: u64,
-    pending_create_proof_wants_manifest: bool,
+    pending_reply: Option<PendingReply>,
 
     // Incoming Data → verify_and_apply_proof
     pending_verify_apply: Option<VerifyAndApplyProofFuture>,
-    /// The block `pending_verify_apply` is storing, if its `Data` had one.
-    block_being_applied: Option<u64>,
-    /// The Data being applied carries an upgrade, so `upgrade_inflight` clears once it is.
-    pending_data_has_upgrade: bool,
 
     // Block request queue: each index needs a missing_nodes call before we
     // can send the Request message.
@@ -365,13 +403,8 @@ impl ChannelState {
             pending_send: None,
             incoming_requests: VecDeque::new(),
             incoming_data: VecDeque::new(),
-            pending_create_proof: None,
-            pending_create_proof_id: 0,
-            pending_create_proof_fork: 0,
-            pending_create_proof_wants_manifest: false,
+            pending_reply: None,
             pending_verify_apply: None,
-            block_being_applied: None,
-            pending_data_has_upgrade: false,
             pending_request_indices: VecDeque::new(),
             pending_missing_nodes: None,
             blocks_requested_in_flight: BTreeMap::new(),
@@ -479,61 +512,25 @@ impl ChannelState {
             cx.waker().wake_by_ref();
         }
 
-        // ── Drive pending_create_proof ─────────────────────────────────────────
-        if self.pending_create_proof.is_none()
+        // ── Drive pending_reply ────────────────────────────────────────────────
+        if self.pending_reply.is_none()
             && let Some(request) = self.incoming_requests.pop_front()
         {
-            self.pending_create_proof_id = request.id;
-            self.pending_create_proof_fork = request.fork;
-            self.pending_create_proof_wants_manifest = request.manifest;
-            self.pending_create_proof = Some(inner.create_proof(
-                request.block,
-                request.hash,
-                request.seek,
-                request.upgrade,
-            ));
+            self.pending_reply = Some(PendingReply::new(request, inner));
         }
-        if let Some(ref mut fut) = self.pending_create_proof {
-            match Pin::new(fut).poll(cx) {
-                Poll::Ready(Ok(maybe_proof)) => {
-                    let req_id = self.pending_create_proof_id;
-                    let req_fork = self.pending_create_proof_fork;
-                    self.pending_create_proof = None;
-                    if !self.incoming_requests.is_empty() {
-                        cx.waker().wake_by_ref();
-                    }
-                    let manifest = if self.pending_create_proof_wants_manifest {
-                        inner.manifest_needed_by_peers().map(Box::new)
-                    } else {
-                        None
-                    };
-                    let reply = match maybe_proof {
-                        Some(proof) => Message::Data(Data {
-                            request: req_id,
-                            fork: req_fork,
-                            hash: proof.hash,
-                            block: proof.block,
-                            seek: proof.seek,
-                            upgrade: proof.upgrade,
-                            manifest,
-                        }),
-                        // We can't serve it (say, a block we no longer have). Say so, as JS
-                        // does, so the peer asks someone else instead of waiting on us.
-                        None => {
-                            debug!(
-                                peer_id = self.state.shared.peer_id,
-                                request_id = req_id,
-                                "send NoData"
-                            );
-                            Message::NoData(NoData { request: req_id })
-                        }
-                    };
-                    self.outgoing.push_back(vec![reply]);
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => {}
+        if let Some(pending_reply) = &mut self.pending_reply
+            && let Poll::Ready(reply) = pending_reply.poll(cx)?
+        {
+            self.pending_reply = None;
+            if let Message::NoData(NoData { request }) = &reply {
+                debug!(
+                    peer_id = self.state.shared.peer_id,
+                    request_id = request,
+                    "send NoData"
+                );
             }
+            self.outgoing.push_back(vec![reply]);
+            cx.waker().wake_by_ref();
         }
 
         // ── Drive pending_verify_apply ─────────────────────────────────────────
@@ -542,32 +539,28 @@ impl ChannelState {
         {
             // Answered, so another block can be requested, but this one stays claimed until it is
             // stored. Until then it counts as missing, and would be requested again.
-            self.block_being_applied = data.block.as_ref().map(|block| block.index);
-            if let Some(index) = self.block_being_applied {
-                self.blocks_requested_in_flight.remove(&index);
+            if let Some(block) = &data.block {
+                self.blocks_requested_in_flight.remove(&block.index);
             }
-            self.pending_data_has_upgrade = data.upgrade.is_some();
             self.pending_verify_apply = Some(inner.verify_and_apply_proof(data.into_proof()));
         }
-        if let Some(ref mut fut) = self.pending_verify_apply {
-            match Pin::new(fut).poll(cx) {
-                // Nothing is requested on the back of a reply: blocks are fetched only for a
-                // waiting `get` or a download range (`next_block_to_request`), as in JS.
-                Poll::Ready(result) => {
-                    self.pending_verify_apply = None;
-                    // Whether or not it verified: one that failed can be requested again.
-                    if let Some(index) = self.block_being_applied.take() {
-                        inner.release_block_request(index, &self.state.shared);
-                    }
-                    if std::mem::take(&mut self.pending_data_has_upgrade) {
-                        self.state.shared.set_upgrade_inflight(false);
-                    }
-                    result?;
-                    // A request slot freed up, and the next Data may be queued.
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Pending => {}
+        // Nothing is requested on the back of a reply: blocks are fetched only for a waiting `get` or
+        // a download range (`next_block_to_request`), as in JS.
+        if let Some(applying) = &mut self.pending_verify_apply
+            && let Poll::Ready(result) = Pin::new(&mut *applying).poll(cx)
+        {
+            // Whether or not it verified: what failed can be requested again.
+            let proof = applying.proof();
+            if let Some(block) = &proof.block {
+                inner.release_block_request(block.index, &self.state.shared);
             }
+            if proof.upgrade.is_some() {
+                self.state.shared.set_upgrade_inflight(false);
+            }
+            self.pending_verify_apply = None;
+            result?;
+            // A request slot freed up, and the next Data may be queued.
+            cx.waker().wake_by_ref();
         }
 
         // ── Release block requests that have gone unanswered too long ──────────
@@ -600,7 +593,7 @@ impl ChannelState {
                 self.send_manifest(&request, inner)
             }
             Message::Request(request) => {
-                if self.pending_create_proof.is_some() {
+                if self.pending_reply.is_some() {
                     trace!(
                         request_id = request.id,
                         queued_requests = self.incoming_requests.len() + 1,

@@ -21,7 +21,7 @@ use crate::{
 };
 use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
-use super::{AppendOutcome, GetOptions, HypercoreOptions, Info};
+use super::{AppendOutcome, HypercoreOptions, Info, WhenMissing};
 
 #[derive(Debug)]
 pub(crate) struct HypercoreInnerInner {
@@ -68,19 +68,16 @@ fn new_header(
             }
         })));
     };
-    let signer = Verifier::new(&manifest.hash()?, &manifest)?.signer();
-    let key_pair = match (signer, key_pair) {
-        (None, None) => None,
-        (Some(signer), None) => Some(PartialKeypair {
-            public: signer,
+    let verifier = Verifier::new(&manifest.hash()?, &manifest)?;
+    let key_pair = match key_pair {
+        Some(key_pair) => {
+            verifier.check_signer_is_sufficient(&key_pair.public)?;
+            Some(key_pair)
+        }
+        None => verifier.only_signer().map(|public| PartialKeypair {
+            public,
             secret: None,
         }),
-        (Some(signer), Some(key_pair)) if key_pair.public == signer => Some(key_pair),
-        (_, Some(_)) => {
-            return Err(HypercoreError::BadArgument {
-                context: "The key pair is not the manifest's signer".to_string(),
-            });
-        }
     };
     Ok(Header::with_manifest(manifest, key_pair)?)
 }
@@ -721,11 +718,47 @@ impl HypercoreInner {
         }
     }
 
-    pub(crate) fn get(&self, index: u64, options: GetOptions) -> GetFuture {
+    /// What the tree was at an earlier `length`, on the current fork. Changes nothing.
+    pub(crate) async fn tree_truncated_to(
+        &self,
+        length: u64,
+    ) -> Result<MerkleTreeChangeset, HypercoreError> {
+        let (fork, read_nodes) = {
+            let inner = self.inner.lock().unwrap();
+            let tree = &inner.tree;
+            if length > tree.length {
+                return Err(HypercoreError::BadArgument {
+                    context: format!("The core has {} blocks, fewer than {length}", tree.length),
+                });
+            }
+            match tree.truncate(length, tree.fork, None)? {
+                Either::Right(truncated) => return Ok(truncated),
+                Either::Left(instructions) => (
+                    tree.fork,
+                    inner.storage.read_infos_to_vec(Vec::from(instructions)),
+                ),
+            }
+        };
+        let nodes = read_nodes.await?;
+        match (self.inner.lock().unwrap().tree).truncate(length, fork, Some(&nodes))? {
+            Either::Right(truncated) => Ok(truncated),
+            Either::Left(_) => Err(HypercoreError::InvalidOperation {
+                context: format!("Could not read the tree at length {length}"),
+            }),
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        index: u64,
+        when_missing: WhenMissing,
+        timeout: Option<std::time::Duration>,
+    ) -> GetFuture {
         GetFuture {
             inner: self.inner.clone(),
             index,
-            options,
+            when_missing,
+            timeout,
             byte_range_fut: None,
             byte_range: None,
             block_read_fut: None,
@@ -809,7 +842,8 @@ impl Future for CreateProofFuture {
                                 inner: this.inner.clone(),
                                 index,
                                 // CreateProofFuture serves local data only; never waits.
-                                options: GetOptions::offline(),
+                                when_missing: WhenMissing::ReturnNone,
+                                timeout: None,
                                 byte_range_fut: None,
                                 byte_range: None,
                                 block_read_fut: None,
@@ -843,7 +877,9 @@ impl Future for CreateProofFuture {
 pub(crate) struct GetFuture {
     inner: Arc<Mutex<HypercoreInnerInner>>,
     index: u64,
-    options: GetOptions,
+    when_missing: WhenMissing,
+    /// See [`GetOptions::timeout`](super::GetOptions::timeout).
+    timeout: Option<std::time::Duration>,
     // Phase 1: resolve byte range
     byte_range_fut: Option<ByteRangeFuture>,
     // Phase 2: read block from storage (only needed if block_store has no cached value)
@@ -852,7 +888,7 @@ pub(crate) struct GetFuture {
     // Replication: drive the background replicator while waiting for this block.
     background: BackgroundFuture,
     waiting: Option<async_broadcast::Receiver<crate::replication::events::Event>>,
-    /// Started on the first miss, from [`GetOptions::timeout`].
+    /// Started on the first miss, from `timeout`.
     timeout_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// For saying who holds the block's request when the wait times out.
     block_requests_in_flight: BlockRequestsInFlight,
@@ -922,8 +958,8 @@ impl GetFuture {
         }
     }
 
-    /// The block is not in the local bitfield. Without `wait`, answer `None`; otherwise
-    /// ask replication for it and wait until it arrives or [`GetOptions::timeout`] elapses.
+    /// The block is not in the local bitfield. Answer `None`, or ask replication for it and
+    /// wait until it arrives or `timeout` elapses.
     ///
     /// Takes the guard `poll` checked the bitfield under, so a block landing between that
     /// check and subscribing to events can't be missed.
@@ -932,7 +968,7 @@ impl GetFuture {
         cx: &mut Context<'_>,
         inner: std::sync::MutexGuard<'_, HypercoreInnerInner>,
     ) -> Poll<Result<Option<Box<[u8]>>, HypercoreError>> {
-        if self.options.wait == Some(false) {
+        if self.when_missing == WhenMissing::ReturnNone {
             return Poll::Ready(Ok(None));
         }
         if self.waiting.is_none() {
@@ -944,7 +980,6 @@ impl GetFuture {
             inner.events.send_on_get(self.index);
             if self.timeout_sleep.is_none() {
                 self.timeout_sleep = self
-                    .options
                     .timeout
                     .map(|timeout| Box::pin(tokio::time::sleep(timeout)));
             }
@@ -1329,6 +1364,11 @@ pub(crate) struct VerifyAndApplyProofFuture {
 }
 
 impl VerifyAndApplyProofFuture {
+    /// What is being applied, also once it has been.
+    pub(crate) fn proof(&self) -> &Proof {
+        &self.proof
+    }
+
     // Run oplog.append_changeset synchronously under the lock and return the
     // BoxFuture that flushes the resulting infos to storage.
     fn start_flush_oplog(
