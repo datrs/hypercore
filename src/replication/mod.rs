@@ -1020,7 +1020,8 @@ struct ConnectionReplicator {
     protocol: Protocol,
     discovery_key: [u8; 32],
     key: [u8; 32],
-    pending_open: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
+    /// An open or reject still to be handed to `protocol`. No event is handled before it is.
+    pending_command: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
     channel_state: Option<ChannelState>,
 }
 
@@ -1034,15 +1035,15 @@ impl ConnectionReplicator {
             protocol,
             discovery_key,
             key,
-            pending_open: None,
+            pending_command: None,
             channel_state: None,
         }
     }
 
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), HypercoreError>> {
-        if let Some(ref mut fut) = self.pending_open {
+        if let Some(ref mut fut) = self.pending_command {
             match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(())) => self.pending_open = None,
+                Poll::Ready(Ok(())) => self.pending_command = None,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
                 Poll::Pending => return Poll::Pending,
             }
@@ -1073,14 +1074,15 @@ impl ConnectionReplicator {
         match event {
             hypercore_protocol::Event::Handshake(_) => {
                 if self.protocol.is_initiator() {
-                    self.pending_open = Some(Box::pin(self.protocol.open(self.key)));
+                    self.pending_command = Some(Box::pin(self.protocol.open(self.key)));
                 }
             }
             hypercore_protocol::Event::DiscoveryKey(dkey) => {
                 if self.discovery_key == dkey {
-                    self.pending_open = Some(Box::pin(self.protocol.open(self.key)));
+                    self.pending_command = Some(Box::pin(self.protocol.open(self.key)));
                 } else {
-                    warn!("Got discovery key for different core: {dkey:?}");
+                    debug!("refusing a channel for another core: {dkey:?}");
+                    self.pending_command = Some(Box::pin(self.protocol.commands().reject(dkey)));
                 }
             }
             hypercore_protocol::Event::Channel(channel) => {
