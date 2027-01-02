@@ -1192,6 +1192,26 @@ async fn blocks_being_stored_are_not_requested_again() {
     assert_eq!(blocks_sent, BLOCK_COUNT, "{bytes_from_writer} bytes sent");
 }
 
+/// A block is asked of one peer at a time, and that ends once it is stored. Otherwise it could never be
+/// asked of anyone again.
+#[tokio::test]
+async fn a_block_cleared_after_its_download_can_be_downloaded_again() {
+    let (writer, reader) = make_writer_reader(&[b"hello"]).await;
+    let (writer_stream, reader_stream) = connected_pair();
+    let writer_replication = tokio::spawn(writer.replicate(writer_stream));
+    let reader_replication = tokio::spawn(reader.replicate(reader_stream));
+
+    for _ in 0..2 {
+        let options = GetOptions::with_timeout(Duration::from_secs(5));
+        let block = reader.get_with_options(0, options).await.unwrap();
+        assert_eq!(block, Some(b"hello".to_vec()));
+        reader.clear(0, 1).await.unwrap();
+        assert!(!reader.has(0));
+    }
+    writer_replication.abort();
+    reader_replication.abort();
+}
+
 /// A writable core whose key is its manifest hash, and the manifest.
 async fn make_manifest_writer(storage: Storage) -> (Hypercore, Manifest) {
     let signing_key = generate_signing_key();

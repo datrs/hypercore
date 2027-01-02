@@ -352,10 +352,6 @@ struct ChannelState {
 
     // Incoming Data → verify_and_apply_proof
     pending_verify_apply: Option<VerifyAndApplyProofFuture>,
-    /// The block `pending_verify_apply` is storing, if its `Data` had one.
-    block_being_applied: Option<u64>,
-    /// The Data being applied carries an upgrade, so `upgrade_inflight` clears once it is.
-    pending_data_has_upgrade: bool,
 
     // Block request queue: each index needs a missing_nodes call before we
     // can send the Request message.
@@ -409,8 +405,6 @@ impl ChannelState {
             incoming_data: VecDeque::new(),
             pending_reply: None,
             pending_verify_apply: None,
-            block_being_applied: None,
-            pending_data_has_upgrade: false,
             pending_request_indices: VecDeque::new(),
             pending_missing_nodes: None,
             blocks_requested_in_flight: BTreeMap::new(),
@@ -545,32 +539,28 @@ impl ChannelState {
         {
             // Answered, so another block can be requested, but this one stays claimed until it is
             // stored. Until then it counts as missing, and would be requested again.
-            self.block_being_applied = data.block.as_ref().map(|block| block.index);
-            if let Some(index) = self.block_being_applied {
-                self.blocks_requested_in_flight.remove(&index);
+            if let Some(block) = &data.block {
+                self.blocks_requested_in_flight.remove(&block.index);
             }
-            self.pending_data_has_upgrade = data.upgrade.is_some();
             self.pending_verify_apply = Some(inner.verify_and_apply_proof(data.into_proof()));
         }
-        if let Some(ref mut fut) = self.pending_verify_apply {
-            match Pin::new(fut).poll(cx) {
-                // Nothing is requested on the back of a reply: blocks are fetched only for a
-                // waiting `get` or a download range (`next_block_to_request`), as in JS.
-                Poll::Ready(result) => {
-                    self.pending_verify_apply = None;
-                    // Whether or not it verified: one that failed can be requested again.
-                    if let Some(index) = self.block_being_applied.take() {
-                        inner.release_block_request(index, &self.state.shared);
-                    }
-                    if std::mem::take(&mut self.pending_data_has_upgrade) {
-                        self.state.shared.set_upgrade_inflight(false);
-                    }
-                    result?;
-                    // A request slot freed up, and the next Data may be queued.
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Pending => {}
+        // Nothing is requested on the back of a reply: blocks are fetched only for a waiting `get` or
+        // a download range (`next_block_to_request`), as in JS.
+        if let Some(applying) = &mut self.pending_verify_apply
+            && let Poll::Ready(result) = Pin::new(&mut *applying).poll(cx)
+        {
+            // Whether or not it verified: what failed can be requested again.
+            let proof = applying.proof();
+            if let Some(block) = &proof.block {
+                inner.release_block_request(block.index, &self.state.shared);
             }
+            if proof.upgrade.is_some() {
+                self.state.shared.set_upgrade_inflight(false);
+            }
+            self.pending_verify_apply = None;
+            result?;
+            // A request slot freed up, and the next Data may be queued.
+            cx.waker().wake_by_ref();
         }
 
         // ── Release block requests that have gone unanswered too long ──────────

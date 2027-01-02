@@ -1356,6 +1356,11 @@ pub(crate) struct VerifyAndApplyProofFuture {
 }
 
 impl VerifyAndApplyProofFuture {
+    /// What is being applied, also once it has been.
+    pub(crate) fn proof(&self) -> &Proof {
+        &self.proof
+    }
+
     // Run oplog.append_changeset synchronously under the lock and return the
     // BoxFuture that flushes the resulting infos to storage.
     fn start_flush_oplog(
