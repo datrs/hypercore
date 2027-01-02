@@ -298,11 +298,15 @@ async fn cores_sign_as_in_js() -> Result<()> {
 
 /// Signers each sign for a shared core from a core of their own, and get the same signatures, and
 /// the same assembled one, as in JS. So some of the signers can use JS and others Rust.
+///
+/// One signs 7 blocks and the other 6, for a shared core of 4. Their patches have a node in common,
+/// which is in the signature once.
 #[tokio::test]
 async fn signers_sign_for_a_shared_core_as_in_js() -> Result<()> {
     let signing_keys = [1, 2, 3].map(|byte| SigningKey::from_bytes(&[byte; 32]));
     let manifest = Manifest {
         quorum: 2,
+        allow_patch: true,
         signers: signing_keys
             .iter()
             .flat_map(|key| Manifest::default_signer(key.verifying_key().to_bytes()).signers)
@@ -316,7 +320,6 @@ async fn signers_sign_for_a_shared_core_as_in_js() -> Result<()> {
 shared = new Hypercore({:?}, {{ manifest: {} }});
 await shared.ready();
 own = shared.session({{ name: 'own' }});
-await own.append([Buffer.from('a'), Buffer.from('b'), Buffer.from('c')]);
 proofs = [];",
         js_storage.path().display().to_string(),
         to_js(&manifest)
@@ -324,17 +327,24 @@ proofs = [];",
     .await?;
 
     let mut proofs = vec![];
-    for (signer, signing_key) in [(2, &signing_keys[2]), (0, &signing_keys[0])] {
-        let own_core = HypercoreBuilder::new(Storage::new_memory().await?)
-            .build()
+    let own_core = HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?;
+    for (signer, signing_key, signed_length) in [(2, &signing_keys[2], 6), (0, &signing_keys[0], 7)]
+    {
+        while own_core.info().length < signed_length {
+            own_core.append(b"block").await?;
+            repl.run("await own.append(Buffer.from('block'));").await?;
+        }
+        let proof = own_core
+            .sign_for(&manifest, signing_key, signed_length)
             .await?;
-        own_core.append_batch([b"a", b"b", b"c"]).await?;
-        let proof = own_core.sign_for(&manifest, signing_key, 3).await?;
+        let proof = own_core.patch_proof(proof, 4..signed_length).await?;
         assert_eq!(proof.signer, signer);
         let js_signature = repl
             .str_run(format!(
                 "signature = shared.core.verifier.sign(own.state.createTreeBatch(), {{ publicKey: hex('{}'), secretKey: hex('{}') }});
-proofs.push({{ signer: {signer}, signature, patch: 0, nodes: null }});
+proofs.push(await multisig.partialSignature({{ state: own.state }}, {signer}, 4, own.length, signature));
 output(signature.toString('hex'))",
                 HEXLOWER.encode(signing_key.verifying_key().as_bytes()),
                 HEXLOWER.encode(&signing_key.to_keypair_bytes()),
@@ -346,6 +356,10 @@ output(signature.toString('hex'))",
     let js_assembled = repl
         .str_run("output(multisig.assemble(proofs).toString('hex'))")
         .await?;
+    let node_counts: Vec<usize> = (proofs.iter())
+        .map(|proof| proof.patch.as_ref().map_or(0, |patch| patch.nodes.len()))
+        .collect();
+    assert_eq!(node_counts, [1, 2]);
     let assembled = MultiSignature::assemble(proofs).to_encoded_bytes()?;
     assert_eq!(HEXLOWER.encode(&assembled), js_assembled);
     repl.run("await own.close(); await shared.close();").await?;

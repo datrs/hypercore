@@ -85,8 +85,8 @@ pub use crate::{
     common::{HypercoreError, Store},
     core::{AppendOutcome, GetFuture, GetOptions, Hypercore, Info, WhenMissing},
     crypto::{
-        DEFAULT_NAMESPACE, Manifest, ManifestSigner, MultiSignature, PartialKeypair, Prologue,
-        SignerProof, generate_signing_key, sign, verify,
+        DEFAULT_NAMESPACE, Manifest, ManifestSigner, MultiSignature, PartialKeypair, Patch,
+        Prologue, SignerProof, generate_signing_key, sign, verify,
     },
     storage::{Storage, StorageTraits},
 };

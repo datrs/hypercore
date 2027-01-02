@@ -1,7 +1,7 @@
 //! Hypercore's main abstraction. Exposes an append-only, secure log structure.
 pub(crate) mod inner;
 
-use std::pin::Pin;
+use std::{num::NonZeroU64, ops::Range, pin::Pin};
 
 use tracing::instrument;
 
@@ -10,7 +10,7 @@ use crate::common::cache::CacheOptions;
 use crate::{
     common::{BitfieldUpdate, HypercoreError},
     core::inner::HypercoreInnerInner,
-    crypto::{Manifest, MultiSignature, PartialKeypair, SignerProof, Verifier},
+    crypto::{Manifest, MultiSignature, PartialKeypair, Patch, SignerProof, Verifier},
     storage::Storage,
 };
 use compact_encoding::CompactEncoding;
@@ -224,7 +224,8 @@ impl Hypercore {
     ///
     /// Each signer keeps a core of its own with the same blocks, on the same fork, and signs the
     /// length that the shared core is to have. [`MultiSignature::assemble`] then combines the proofs
-    /// of a quorum for [`Hypercore::append_batch_with_signature`].
+    /// of a quorum for [`Hypercore::append_batch_with_signature`]. Signers that are not equally far
+    /// can sign different lengths, if the manifest allows it: see [`Hypercore::patch_proof`].
     ///
     /// # Warning
     ///
@@ -249,7 +250,57 @@ impl Hypercore {
         let apply_lock = ininner!(self).apply_lock.clone();
         let _applying = apply_lock.lock().await;
         let tree = self.inner.tree_truncated_to(length).await?;
-        verifier.sign_as_one_of_quorum(signing_key, &tree.hash(), length, tree.fork)
+        verifier.sign_as_one_of_quorum(signing_key, &tree)
+    }
+
+    /// Makes a signer's `proof` of more blocks than the shared core is to have count for that core.
+    /// JS `multisig.partialSignature`.
+    ///
+    /// `unshared_blocks` are those that were signed but will not be in the shared core: from its new
+    /// length to the length given to [`Hypercore::sign_for`]. This core must have the signed blocks,
+    /// or at least their tree, but needs no key. So the signers can sign as they go, and whoever
+    /// assembles a signature picks the length, at most the one that a quorum has signed.
+    ///
+    /// Only for a manifest with [`allow_patch`](Manifest::allow_patch). Otherwise all signers must
+    /// sign the same length, and a patch is ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`HypercoreError::BadArgument`] if this core does not have the `unshared_blocks`, or if they
+    /// end before they start.
+    #[instrument(err, skip(self, proof))]
+    pub async fn patch_proof(
+        &self,
+        proof: SignerProof,
+        unshared_blocks: Range<u64>,
+    ) -> Result<SignerProof, HypercoreError> {
+        let Range { start, end } = unshared_blocks;
+        let length = end
+            .checked_sub(start)
+            .filter(|_| end <= self.info().length)
+            .ok_or_else(|| HypercoreError::BadArgument {
+                context: format!("The core has no blocks {start}..{end}"),
+            })?;
+        let Some(length) = NonZeroU64::new(length) else {
+            return Ok(SignerProof {
+                patch: None,
+                ..proof
+            });
+        };
+        let upgrade = RequestUpgrade {
+            start,
+            length: length.get(),
+        };
+        let nodes = (self.create_proof(None, None, None, Some(upgrade)).await?)
+            .and_then(|proof| proof.upgrade)
+            .ok_or_else(|| HypercoreError::InvalidOperation {
+                context: format!("Could not read the tree of blocks {start}..{end}"),
+            })?
+            .nodes;
+        Ok(SignerProof {
+            patch: Some(Patch { length, nodes }),
+            ..proof
+        })
     }
 
     /// Appends `batch` with the given `signature`, or else signed with the core's own key pair.

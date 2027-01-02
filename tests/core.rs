@@ -2,9 +2,10 @@ pub mod common;
 
 use anyhow::Result;
 use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
+use compact_encoding::CompactEncoding;
 use hypercore::{
-    GetOptions, Hypercore, HypercoreBuilder, HypercoreError, Manifest, MultiSignature, SigningKey,
-    Storage, generate_signing_key,
+    GetOptions, Hypercore, HypercoreBuilder, HypercoreError, Manifest, MultiSignature, SignerProof,
+    SigningKey, Storage, generate_signing_key,
 };
 use hypercore_schema::{RequestBlock, RequestUpgrade};
 use std::{
@@ -605,6 +606,71 @@ async fn an_append_without_the_signature_of_a_quorum_changes_nothing() -> Result
         .append_batch_with_signature([b"block"], &quorum)
         .await?;
     assert_eq!(shared.get(0).await?, Some(b"block".to_vec()));
+    Ok(())
+}
+
+/// Every pair of lengths up to 17 blocks, so that the shared core's tree has to grow in every way a
+/// small tree can. One signer has signed more than the shared core gets and the other just that.
+#[tokio::test]
+async fn signers_that_signed_different_lengths_append_what_both_signed() -> Result<()> {
+    const MOST_BLOCKS: u8 = 17;
+    let ([a, b, _], manifest) = two_of_three_signers();
+    let manifest = Manifest {
+        allow_patch: true,
+        ..manifest
+    };
+    let blocks: Vec<[u8; 1]> = (0..MOST_BLOCKS).map(|block| [block]).collect();
+    let own_core = memory_core().await?;
+    own_core.append_batch(&blocks).await?;
+
+    for shared_length in 1..=u64::from(MOST_BLOCKS) {
+        let shared_blocks = &blocks[..shared_length as usize];
+        let proof_b = own_core.sign_for(&manifest, &b, shared_length).await?;
+        for signed_length in shared_length..=u64::from(MOST_BLOCKS) {
+            let lengths = format!("{signed_length} signed, {shared_length} shared");
+            let proof_a = own_core.sign_for(&manifest, &a, signed_length).await?;
+            let patched = own_core
+                .patch_proof(proof_a.clone(), shared_length..signed_length)
+                .await?;
+            // As if it was sent to whoever assembles the signature.
+            let encoded = patched.to_encoded_bytes()?;
+            let (received, rest) = SignerProof::decode(&encoded)?;
+            assert_eq!((&received, rest), (&patched, &[][..]), "{lengths}");
+
+            let shared = HypercoreBuilder::new(Storage::new_memory().await?)
+                .manifest(manifest.clone())
+                .build()
+                .await?;
+            if signed_length > shared_length {
+                let unpatched = MultiSignature::assemble(vec![proof_a, proof_b.clone()]);
+                shared
+                    .append_batch_with_signature(shared_blocks, &unpatched)
+                    .await
+                    .expect_err(&lengths);
+            }
+            let signature = MultiSignature::assemble(vec![received, proof_b.clone()]);
+            shared
+                .append_batch_with_signature(shared_blocks, &signature)
+                .await?;
+            assert_eq!(shared.info().length, shared_length, "{lengths}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_proof_is_patched_only_with_blocks_the_core_has() -> Result<()> {
+    let ([a, _, _], manifest) = two_of_three_signers();
+    let own_core = memory_core().await?;
+    own_core.append_batch([b"0", b"1"]).await?;
+    let proof = own_core.sign_for(&manifest, &a, 2).await?;
+    #[allow(clippy::reversed_empty_ranges)]
+    for blocks in [1..3, 2..1, 0..u64::MAX] {
+        assert!(matches!(
+            own_core.patch_proof(proof.clone(), blocks).await,
+            Err(HypercoreError::BadArgument { .. })
+        ));
+    }
     Ok(())
 }
 

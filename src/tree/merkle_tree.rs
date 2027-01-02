@@ -1421,6 +1421,20 @@ fn verify_tree(
     Ok(root)
 }
 
+/// The length of a tree of `start` blocks after an upgrade of `length` more. Fails if that is more
+/// than a core can have, as both can come from a peer.
+pub(crate) fn end_of_upgrade(start: u64, length: u64) -> Result<u64, HypercoreError> {
+    start
+        .checked_add(length)
+        .filter(|end| *end <= MAX_CORE_LENGTH)
+        .ok_or_else(|| HypercoreError::InvalidOperation {
+            context: format!(
+                "An upgrade of {length} blocks from block {start} goes past {MAX_CORE_LENGTH}, the \
+                 most a core can have"
+            ),
+        })
+}
+
 fn verify_upgrade(
     fork: u64,
     upgrade: &DataUpgrade,
@@ -1428,17 +1442,7 @@ fn verify_upgrade(
     verifier: Option<&Verifier>,
     changeset: &mut MerkleTreeChangeset,
 ) -> Result<bool, HypercoreError> {
-    let end = upgrade
-        .start
-        .checked_add(upgrade.length)
-        .filter(|end| *end <= MAX_CORE_LENGTH)
-        .ok_or_else(|| HypercoreError::InvalidOperation {
-            context: format!(
-                "An upgrade of {} blocks from block {} goes past {MAX_CORE_LENGTH}, the most a \
-                 core can have",
-                upgrade.length, upgrade.start
-            ),
-        })?;
+    let end = end_of_upgrade(upgrade.start, upgrade.length)?;
     let prologue = verifier.and_then(Verifier::prologue);
     // The prologue's hash says nothing about part of its tree, so a peer must send all of it.
     if let Some(prologue) = prologue
@@ -1457,31 +1461,7 @@ fn verify_upgrade(
     } else {
         NodeQueue::new(upgrade.nodes.clone(), None)
     };
-    let mut grow: bool = !changeset.roots.is_empty();
-    let mut i: usize = 0;
-    let to: u64 = 2 * end;
-    let mut iter = flat_tree::Iterator::new(0);
-    while iter.full_root(to) {
-        if i < changeset.roots.len() && changeset.roots[i].index == iter.index() {
-            i += 1;
-            iter.next_tree();
-            continue;
-        }
-        if grow {
-            grow = false;
-            let root_index = iter.index();
-            if i < changeset.roots.len() {
-                iter.seek(changeset.roots[changeset.roots.len() - 1].index);
-                while iter.index() != root_index {
-                    changeset.append_root(q.shift(iter.sibling())?, &mut iter);
-                }
-                iter.next_tree();
-                continue;
-            }
-        }
-        changeset.append_root(q.shift(iter.index())?, &mut iter);
-        iter.next_tree();
-    }
+    changeset.grow_to(end, |index| q.shift(index))?;
     // Before additional nodes take the tree past the prologue, where only its signature is checked.
     if let Some(prologue) = prologue
         && changeset.length == prologue.length
@@ -1493,8 +1473,8 @@ fn verify_upgrade(
     }
     let extra = &upgrade.additional_nodes;
 
-    iter.seek(changeset.roots[changeset.roots.len() - 1].index);
-    i = 0;
+    let mut iter = flat_tree::Iterator::new(changeset.roots[changeset.roots.len() - 1].index);
+    let mut i = 0;
 
     while i < extra.len() && extra[i].index == iter.sibling() {
         changeset.append_root(extra[i].clone(), &mut iter);

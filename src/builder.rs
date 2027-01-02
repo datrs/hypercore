@@ -93,8 +93,8 @@ impl HypercoreBuilder {
     /// [`Hypercore::append_batch_with_signature`]: crate::Hypercore::append_batch_with_signature
     ///
     /// Building fails if the storage already holds another core, if the quorum is more than the
-    /// signers, or 0 without a prologue, or if the manifest needs something not supported yet:
-    /// `allow_patch`, or version 0.
+    /// signers, or 0 without a prologue, or if the manifest has version 0, which is not
+    /// supported yet.
     ///
     /// A manifest with a [`Prologue`] and no signer makes a core that holds just the prologue's
     /// blocks, which no one can change. It takes no key pair, and gets its blocks from peers or
