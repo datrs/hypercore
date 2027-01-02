@@ -95,3 +95,7 @@ harness = false
 [[bench]]
 name = "disk"
 harness = false
+
+# Unreleased: version 3 manifests. Needs hypercore_schema 0.4.1.
+[patch.crates-io]
+hypercore_schema = { path = "../schema" }

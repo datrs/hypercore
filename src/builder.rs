@@ -87,7 +87,7 @@ impl HypercoreBuilder {
     ///
     /// The key pair must be the manifest's signer. Without one the core is read-only, a replica of
     /// the core the manifest describes. Building fails if the storage already holds another core,
-    /// or if the manifest needs something not supported yet: only version 1 and 2 manifests with
+    /// or if the manifest needs something not supported yet: only version 1 to 3 manifests with
     /// one signer, a prologue, or both, and no `allow_patch`, are.
     ///
     /// A manifest with a [`Prologue`] and no signer makes a core that holds just the prologue's

@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a download.
 * Hypercore 11 manifests, public: `Manifest`, `ManifestSigner`, `Prologue` and
   `DEFAULT_NAMESPACE`. `Manifest` encodes and decodes every manifest version JS hypercore 11 does
-  (0, 1 and 2, with multiple signers, `allow_patch`, `prologue`, `linked` and `user_data`), and
+  (0 to 3, with multiple signers, `allow_patch`, `prologue`, `linked` and `user_data`), and
   `Manifest::hash` is JS's `manifestHash`, the key of a non-compat core. `Manifest::default_signer`
   is the version 1 manifest JS hypercore 11 and corestore 7 give a core with one signer. A
   manifest its version cannot encode is an error, where JS would silently drop the fields. Checked

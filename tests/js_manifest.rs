@@ -81,8 +81,8 @@ fn signer(byte: u8) -> ManifestSigner {
     }
 }
 
-/// One manifest of every shape the encoding has: each version 0 type, and version 1 and 2 with
-/// and without each optional field.
+/// One manifest of every shape the encoding has: each version 0 type, and versions 1 to 3 with
+/// and without optional fields.
 fn manifests() -> Vec<Manifest> {
     let single = Manifest::default_signer([1; 32]);
     let multiple = Manifest {
@@ -135,13 +135,23 @@ fn manifests() -> Vec<Manifest> {
             prologue,
             linked: Some(vec![[9; 32], [10; 32]]),
             user_data: Some(b"hello".to_vec()),
-            ..multiple
+            ..multiple.clone()
         },
         Manifest {
             version: 2,
             linked: Some(vec![]),
             user_data: Some(vec![]),
+            ..single.clone()
+        },
+        Manifest {
+            version: 3,
             ..single
+        },
+        Manifest {
+            version: 3,
+            linked: Some(vec![[9; 32], [10; 32]]),
+            user_data: Some(b"hello".to_vec()),
+            ..multiple
         },
     ]
 }
@@ -235,12 +245,17 @@ async fn cores_sign_as_in_js() -> Result<()> {
         user_data: Some(b"hello".to_vec()),
         ..Manifest::default_signer(public_key)
     };
+    let version_3 = Manifest {
+        version: 3,
+        ..linked.clone()
+    };
     let mut repl = start_js().await?;
     for manifest in [
         None,
         Some(Manifest::default_signer(public_key)),
         Some(own_namespace),
         Some(linked),
+        Some(version_3),
     ] {
         let mut builder =
             HypercoreBuilder::new(Storage::new_memory().await?).key_pair(key_pair.clone());

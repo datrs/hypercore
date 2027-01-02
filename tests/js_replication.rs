@@ -582,12 +582,10 @@ async fn a_rust_writer_notices_a_js_reader_going_away() -> Result<()> {
     Ok(())
 }
 
-/// A Rust reader with only the key of a hypercore 11 core gets the manifest from its JS writer, and
-/// passes it on to a JS reader that has only the key too.
-#[tokio::test]
-async fn a_js_11_writer_replicates_by_key_through_rust_to_a_js_11_reader() -> Result<()> {
+/// A Rust reader with only the key of `js_writer`'s empty hypercore 11 core gets the manifest from
+/// it, and passes it on to a JS reader that has only the key too. Returns that manifest.
+async fn js_11_writer_through_rust_to_js_11_reader(mut js_writer: JsPeer) -> Result<Manifest> {
     let written = blocks(10, 64);
-    let mut js_writer = JsPeer::writer_11().await?;
     js_writer.append(&written).await?;
     let key = js_writer.key().await?;
     let replica = rust_reader(key).await?;
@@ -604,7 +602,34 @@ async fn a_js_11_writer_replicates_by_key_through_rust_to_a_js_11_reader() -> Re
         connect_rust(&mut js_reader, &replica, Initiator::Rust, Driving::Spawned).await?;
     assert_eq!(js_reader.update_and_length().await?, 10);
     assert_eq!(js_reader.blocks(0, 10).await?, written);
-    js_reader.stop().await
+    js_reader.stop().await?;
+    Ok(manifest)
+}
+
+#[tokio::test]
+async fn a_js_11_writer_replicates_by_key_through_rust_to_a_js_11_reader() -> Result<()> {
+    let manifest = js_11_writer_through_rust_to_js_11_reader(JsPeer::writer_11().await?).await?;
+    assert_eq!(manifest.version, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_version_3_manifest_replicates_by_key_through_rust_to_a_js_11_reader() -> Result<()> {
+    let new_core = "((keyPair) => new Hypercore(storage, {
+  keyPair,
+  manifest: {
+    version: 3,
+    signers: [{ publicKey: keyPair.publicKey }],
+    linked: [Buffer.alloc(32, 9)],
+    userData: Buffer.from('hello')
+  }
+}))(require('hypercore-crypto').keyPair())";
+    let js_writer = JsPeer::start(HYPERCORE_11, new_core).await?;
+    let manifest = js_11_writer_through_rust_to_js_11_reader(js_writer).await?;
+    assert_eq!(manifest.version, 3);
+    assert_eq!(manifest.linked, Some(vec![[9; 32]]));
+    assert_eq!(manifest.user_data.as_deref(), Some(&b"hello"[..]));
+    Ok(())
 }
 
 #[tokio::test]
