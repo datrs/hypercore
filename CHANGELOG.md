@@ -30,8 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JS hypercore 11.42.0. Given a manifest and no key pair, the core is a read-only replica.
   `allow_patch` and version 0 manifests are errors.
 * Cores with several signers, of which a quorum must sign: they are verified and replicated as in JS
-  hypercore 11. Appending to one needs a quorum of 1, as signing together with others is not
-  supported yet.
+  hypercore 11. With a quorum of 1, any one of them can append. For a larger one each signer signs
+  the length the core is to have with `Hypercore::sign_for`, on a core of its own with the same
+  blocks. `MultiSignature::assemble` combines the resulting `SignerProof`s, and
+  `Hypercore::append_batch_with_signature` checks the signature and appends. The signatures are the
+  same bytes as in JS, so JS and Rust signers can sign together.
   Without a manifest, cores are compat as before.
 * Prologues, as in JS hypercore 11: a core's first blocks verified by their tree hash in the
   manifest, without a signature. A manifest with a prologue and no signer makes a core no one can

@@ -85,9 +85,12 @@ impl HypercoreBuilder {
     /// Make a core whose key is the hash of `manifest`, as JS hypercore 11 and corestore 7 do,
     /// instead of a compat core, whose key is its signer's public key.
     ///
-    /// The key pair must be one of the manifest's signers, and the manifest's quorum 1: making
-    /// signatures together with other signers is not supported yet. Without a key pair the core is
-    /// read-only, a replica of the core the manifest describes.
+    /// The key pair must be one of the manifest's signers, and the manifest's quorum 1. Without a
+    /// key pair the core is a replica of the core the manifest describes. It changes only through
+    /// its peers, or through [`Hypercore::append_batch_with_signature`], which is how to append
+    /// to a core with a larger quorum.
+    ///
+    /// [`Hypercore::append_batch_with_signature`]: crate::Hypercore::append_batch_with_signature
     ///
     /// Building fails if the storage already holds another core, if the quorum is more than the
     /// signers, or 0 without a prologue, or if the manifest needs something not supported yet:

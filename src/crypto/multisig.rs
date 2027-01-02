@@ -7,22 +7,42 @@ use compact_encoding::{
 use ed25519_dalek::SIGNATURE_LENGTH;
 use hypercore_schema::Node;
 
-/// What JS `multisig.assemble` encodes and `multisig.inflate` decodes.
+/// The signatures of a quorum of a core's signers, for
+/// [`Hypercore::append_batch_with_signature`]. Its encoding is what JS `multisig.assemble` returns.
+///
+/// [`Hypercore::append_batch_with_signature`]: crate::Hypercore::append_batch_with_signature
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct MultiSignature {
+pub struct MultiSignature {
     pub(crate) proofs: Vec<SignerProof>,
     /// Tree nodes for proofs with a [`SignerProof::patch_length`]. Empty without `allow_patch`.
     pub(crate) patch_nodes: Vec<Node>,
 }
 
-/// One signer's part of a [`MultiSignature`].
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SignerProof {
+/// One signer's part of a [`MultiSignature`], made by [`Hypercore::sign_for`]. Encode it to send it
+/// to whoever assembles the parts.
+///
+/// [`Hypercore::sign_for`]: crate::Hypercore::sign_for
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerProof {
     /// Index in the manifest's signers.
-    pub(crate) signer: u64,
-    pub(crate) signature: [u8; SIGNATURE_LENGTH],
+    pub signer: u64,
+    /// The signer's Ed25519 signature.
+    pub signature: [u8; SIGNATURE_LENGTH],
     /// How many blocks past the tree's length were signed. Only used with `allow_patch`.
-    pub(crate) patch_length: u64,
+    pub patch_length: u64,
+}
+
+impl MultiSignature {
+    /// Puts together the proofs of different signers, as many as the manifest's quorum. JS
+    /// `multisig.assemble`.
+    ///
+    /// They are not checked here, but when the signature is used.
+    pub fn assemble(proofs: Vec<SignerProof>) -> Self {
+        Self {
+            proofs,
+            patch_nodes: vec![],
+        }
+    }
 }
 
 impl CompactEncoding for MultiSignature {

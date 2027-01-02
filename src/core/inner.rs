@@ -71,7 +71,7 @@ fn new_header(
     let verifier = Verifier::new(&manifest.hash()?, &manifest)?;
     let key_pair = match key_pair {
         Some(key_pair) => {
-            verifier.index_of_sufficient_signer(&key_pair.public)?;
+            verifier.check_signer_is_sufficient(&key_pair.public)?;
             Some(key_pair)
         }
         None => verifier.only_signer().map(|public| PartialKeypair {
@@ -714,6 +714,36 @@ impl HypercoreInner {
             Either::Right(byte_offset) => Ok(byte_offset),
             Either::Left(_) => Err(HypercoreError::InvalidOperation {
                 context: format!("Could not read offset for index {index} from tree"),
+            }),
+        }
+    }
+
+    /// What the tree was at an earlier `length`, on the current fork. Changes nothing.
+    pub(crate) async fn tree_truncated_to(
+        &self,
+        length: u64,
+    ) -> Result<MerkleTreeChangeset, HypercoreError> {
+        let (fork, read_nodes) = {
+            let inner = self.inner.lock().unwrap();
+            let tree = &inner.tree;
+            if length > tree.length {
+                return Err(HypercoreError::BadArgument {
+                    context: format!("The core has {} blocks, fewer than {length}", tree.length),
+                });
+            }
+            match tree.truncate(length, tree.fork, None)? {
+                Either::Right(truncated) => return Ok(truncated),
+                Either::Left(instructions) => (
+                    tree.fork,
+                    inner.storage.read_infos_to_vec(Vec::from(instructions)),
+                ),
+            }
+        };
+        let nodes = read_nodes.await?;
+        match (self.inner.lock().unwrap().tree).truncate(length, fork, Some(&nodes))? {
+            Either::Right(truncated) => Ok(truncated),
+            Either::Left(_) => Err(HypercoreError::InvalidOperation {
+                context: format!("Could not read the tree at length {length}"),
             }),
         }
     }

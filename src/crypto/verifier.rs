@@ -71,22 +71,26 @@ impl Verifier {
         }
     }
 
-    /// The index of the signer with this `public_key`. Fails if there is none, or if its signature
-    /// alone is not enough to change the core.
-    pub(crate) fn index_of_sufficient_signer(
+    fn index_of_signer(&self, public_key: &VerifyingKey) -> Result<usize, HypercoreError> {
+        (self.signers.iter())
+            .position(|signer| signer == public_key)
+            .ok_or_else(|| bad_argument("The key is not one of the manifest's signers"))
+    }
+
+    /// Fails if no signer has this `public_key`, or if its signature alone is not enough to change
+    /// the core.
+    pub(crate) fn check_signer_is_sufficient(
         &self,
         public_key: &VerifyingKey,
-    ) -> Result<usize, HypercoreError> {
-        let index = (self.signers.iter())
-            .position(|signer| signer == public_key)
-            .ok_or_else(|| bad_argument("The key pair is not one of the manifest's signers"))?;
+    ) -> Result<(), HypercoreError> {
+        self.index_of_signer(public_key)?;
         if self.quorum != 1 {
             return Err(bad_argument(&format!(
                 "One key pair can not sign for a quorum of {}",
                 self.quorum
             )));
         }
-        Ok(index)
+        Ok(())
     }
 
     pub(crate) fn prologue(&self) -> Option<&Prologue> {
@@ -94,7 +98,7 @@ impl Verifier {
     }
 
     /// Signs the tree with this root `tree_hash`. Fails if `signing_key`'s signature is not
-    /// enough, see [`Verifier::index_of_sufficient_signer`].
+    /// enough, see [`Verifier::check_signer_is_sufficient`].
     pub(crate) fn sign(
         &self,
         signing_key: &SigningKey,
@@ -102,7 +106,26 @@ impl Verifier {
         length: u64,
         fork: u64,
     ) -> Result<Box<[u8]>, HypercoreError> {
-        let signer = self.index_of_sufficient_signer(&signing_key.verifying_key())?;
+        self.check_signer_is_sufficient(&signing_key.verifying_key())?;
+        let proof = self.sign_as_one_of_quorum(signing_key, tree_hash, length, fork)?;
+        match self.scheme {
+            SignatureScheme::Compat => Ok(proof.signature.into()),
+            SignatureScheme::ManifestHash(_) => {
+                Ok(MultiSignature::assemble(vec![proof]).to_encoded_bytes()?)
+            }
+        }
+    }
+
+    /// Signs like [`Verifier::sign`], but as one of the quorum, whose other signatures may still
+    /// be missing.
+    pub(crate) fn sign_as_one_of_quorum(
+        &self,
+        signing_key: &SigningKey,
+        tree_hash: &[u8],
+        length: u64,
+        fork: u64,
+    ) -> Result<SignerProof, HypercoreError> {
+        let signer = self.index_of_signer(&signing_key.verifying_key())?;
         if let Some(prologue) = &self.prologue
             && length < prologue.length
         {
@@ -114,18 +137,11 @@ impl Verifier {
             });
         }
         let signature = sign(signing_key, &self.signable(tree_hash, length, fork)?).to_bytes();
-        match self.scheme {
-            SignatureScheme::Compat => Ok(signature.into()),
-            SignatureScheme::ManifestHash(_) => Ok(MultiSignature {
-                proofs: vec![SignerProof {
-                    signer: signer as u64,
-                    signature,
-                    patch_length: 0,
-                }],
-                patch_nodes: vec![],
-            }
-            .to_encoded_bytes()?),
-        }
+        Ok(SignerProof {
+            signer: signer as u64,
+            signature,
+            patch_length: 0,
+        })
     }
 
     /// Checks a signature made by [`Verifier::sign`], here or in JS. A tree as long as the
@@ -411,12 +427,7 @@ mod tests {
                 patch_length: 0,
             })
             .collect();
-        MultiSignature {
-            proofs,
-            patch_nodes: vec![],
-        }
-        .to_encoded_bytes()
-        .unwrap()
+        MultiSignature::assemble(proofs).to_encoded_bytes().unwrap()
     }
 
     #[test]

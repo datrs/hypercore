@@ -10,9 +10,11 @@ use crate::common::cache::CacheOptions;
 use crate::{
     common::{BitfieldUpdate, HypercoreError},
     core::inner::HypercoreInnerInner,
-    crypto::{Manifest, PartialKeypair},
+    crypto::{Manifest, MultiSignature, PartialKeypair, SignerProof, Verifier},
     storage::Storage,
 };
+use compact_encoding::CompactEncoding;
+use ed25519_dalek::SigningKey;
 use hypercore_schema::{Proof, RequestBlock, RequestSeek, RequestUpgrade};
 
 pub(crate) use inner::HypercoreInner;
@@ -45,6 +47,12 @@ macro_rules! ininner {
     ($self:expr) => {
         $self.inner.inner.lock().unwrap()
     };
+}
+
+/// Where the signature of an append comes from.
+enum Signing<'a> {
+    Given(&'a MultiSignature),
+    With(Box<SigningKey>),
 }
 
 /// Hypercore is an append-only log structure.
@@ -188,35 +196,101 @@ impl Hypercore {
         &self,
         batch: B,
     ) -> Result<AppendOutcome, HypercoreError> {
+        self.append_batch_signed(batch.as_ref(), None).await
+    }
+
+    /// Appends `batch` to a core that needs the signatures of several signers, which each made
+    /// theirs with [`Hypercore::sign_for`]. JS `core.append(blocks, { signature })`.
+    ///
+    /// This core needs no key pair. Nothing is stored unless the signature is that of a quorum for
+    /// exactly this core with `batch` appended.
+    #[instrument(err, skip_all, fields(batch_len = batch.as_ref().len()))]
+    pub async fn append_batch_with_signature<A: AsRef<[u8]>, B: AsRef<[A]>>(
+        &self,
+        batch: B,
+        signature: &MultiSignature,
+    ) -> Result<AppendOutcome, HypercoreError> {
+        self.append_batch_signed(batch.as_ref(), Some(signature))
+            .await
+    }
+
+    /// Signs the first `length` blocks of this core for another core, whose manifest names several
+    /// signers of which `signing_key` is one.
+    ///
+    /// Each signer keeps a core of its own with the same blocks, on the same fork, and signs the
+    /// length that the shared core is to have. [`MultiSignature::assemble`] then combines the proofs
+    /// of a quorum for [`Hypercore::append_batch_with_signature`].
+    ///
+    /// # Warning
+    ///
+    /// The signature says that the signer agrees to every one of these blocks, and it can not be
+    /// taken back. Never sign different blocks for the same shared core, length and fork, for
+    /// example from two cores. If a quorum does, both versions of the shared core are valid and its
+    /// peers can end up with different ones. This is not checked.
+    ///
+    /// # Errors
+    ///
+    /// [`HypercoreError::BadArgument`] if this core has fewer than `length` blocks or `signing_key`
+    /// is not one of the signers.
+    #[instrument(err, skip(self, shared_core_manifest, signing_key))]
+    pub async fn sign_for(
+        &self,
+        shared_core_manifest: &Manifest,
+        signing_key: &SigningKey,
+        length: u64,
+    ) -> Result<SignerProof, HypercoreError> {
+        let verifier = Verifier::new(&shared_core_manifest.hash()?, shared_core_manifest)?;
+        // The tree must not be truncated while its nodes are read.
+        let apply_lock = ininner!(self).apply_lock.clone();
+        let _applying = apply_lock.lock().await;
+        let tree = self.inner.tree_truncated_to(length).await?;
+        verifier.sign_as_one_of_quorum(signing_key, &tree.hash(), length, tree.fork)
+    }
+
+    /// Appends `batch` with the given `signature`, or else signed with the core's own key pair.
+    async fn append_batch_signed<A: AsRef<[u8]>>(
+        &self,
+        batch: &[A],
+        signature: Option<&MultiSignature>,
+    ) -> Result<AppendOutcome, HypercoreError> {
         // Another change made before this one is committed would write to the same places.
         let apply_lock = ininner!(self).apply_lock.clone();
         let _applying = apply_lock.lock().await;
 
-        let (Some(secret_key), Some(verifier)) = (
-            self.inner.key_pair().and_then(|key_pair| key_pair.secret),
-            ininner!(self).verifier.clone(),
-        ) else {
-            return Err(HypercoreError::NotWritable);
+        let secret_key = self.inner.key_pair().and_then(|key_pair| key_pair.secret);
+        let signing = match (signature, secret_key) {
+            (Some(signature), _) => Signing::Given(signature),
+            (None, Some(secret_key)) => Signing::With(Box::new(secret_key)),
+            (None, None) => return Err(HypercoreError::NotWritable),
+        };
+        let Some(verifier) = ininner!(self).verifier.clone() else {
+            return Err(HypercoreError::InvalidOperation {
+                context: "The core's manifest is not known yet".to_string(),
+            });
         };
 
-        if batch.as_ref().is_empty() {
+        if batch.is_empty() {
             return Ok(self.inner.append_outcome());
         }
 
         // Create a changeset for the tree
         let mut changeset = ininner!(self).tree.changeset();
         let mut batch_length: usize = 0;
-        for data in batch.as_ref().iter() {
+        for data in batch {
             batch_length += changeset.append(data.as_ref());
         }
-        changeset.hash_and_sign(&verifier, &secret_key)?;
+        match signing {
+            Signing::Given(signature) => {
+                changeset.verify_and_set_signature(&signature.to_encoded_bytes()?, &verifier)?;
+            }
+            Signing::With(secret_key) => changeset.hash_and_sign(&verifier, &secret_key)?,
+        }
 
         // Write the received data to the block store
         let byte_length = ininner!(self).tree.byte_length;
-        let info =
-            ininner!(self)
-                .block_store
-                .append_batch(batch.as_ref(), batch_length, byte_length);
+        let info = ininner!(self)
+            .block_store
+            .append_batch(batch, batch_length, byte_length);
         { ininner!(self).storage.flush_info(info) }.await?;
 
         // Append the changeset to the Oplog

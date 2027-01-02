@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use hypercore::{
-    Hypercore, HypercoreBuilder, Manifest, PartialKeypair, Prologue, Storage, generate_signing_key,
+    Hypercore, HypercoreBuilder, Manifest, MultiSignature, PartialKeypair, Prologue, Storage,
+    generate_signing_key,
 };
 use hypercore_handshake::{
     Cipher, CipherTrait,
@@ -728,6 +729,43 @@ async fn a_rust_writer_that_is_one_of_several_signers_replicates_to_a_js_11_read
     }
     let mut js = JsPeer::reader_11(&writer.key()).await?;
     let _serving = connect_rust(&mut js, &writer, Initiator::Js, Driving::Spawned).await?;
+    assert_eq!(js.update_and_length().await?, 5);
+    assert_eq!(js.blocks(0, 5).await?, written);
+    js.stop().await
+}
+
+/// Two of three signers sign in Rust, for a core that none of them could append to alone.
+#[tokio::test]
+async fn a_rust_core_signed_by_a_quorum_replicates_by_key_to_a_js_11_reader() -> Result<()> {
+    let written = blocks(5, 32);
+    let signing_keys = [(); 3].map(|()| generate_signing_key());
+    let manifest = Manifest {
+        quorum: 2,
+        signers: signing_keys
+            .iter()
+            .flat_map(|key| Manifest::default_signer(key.verifying_key().to_bytes()).signers)
+            .collect(),
+        ..Manifest::default_signer([0; 32])
+    };
+    let shared = HypercoreBuilder::new(Storage::new_memory().await?)
+        .manifest(manifest.clone())
+        .build()
+        .await?;
+    let own_core = rust_writer(&written).await?;
+    let proofs = vec![
+        own_core
+            .sign_for(&manifest, &signing_keys[2], own_core.info().length)
+            .await?,
+        own_core
+            .sign_for(&manifest, &signing_keys[1], own_core.info().length)
+            .await?,
+    ];
+    shared
+        .append_batch_with_signature(&written, &MultiSignature::assemble(proofs))
+        .await?;
+
+    let mut js = JsPeer::reader_11(&shared.key()).await?;
+    let _serving = connect_rust(&mut js, &shared, Initiator::Js, Driving::Spawned).await?;
     assert_eq!(js.update_and_length().await?, 5);
     assert_eq!(js.blocks(0, 5).await?, written);
     js.stop().await

@@ -11,8 +11,8 @@ use anyhow::Result;
 use compact_encoding::CompactEncoding;
 use data_encoding::HEXLOWER;
 use hypercore::{
-    DEFAULT_NAMESPACE, Hypercore, HypercoreBuilder, Manifest, ManifestSigner, PartialKeypair,
-    Prologue, SigningKey, Storage,
+    DEFAULT_NAMESPACE, Hypercore, HypercoreBuilder, Manifest, ManifestSigner, MultiSignature,
+    PartialKeypair, Prologue, SigningKey, Storage,
 };
 use hypercore_schema::RequestUpgrade;
 use rusty_nodejs_repl::{Config, Repl};
@@ -293,5 +293,61 @@ async fn cores_sign_as_in_js() -> Result<()> {
         }
         repl.run("await core.close();").await?;
     }
+    Ok(())
+}
+
+/// Signers each sign for a shared core from a core of their own, and get the same signatures, and
+/// the same assembled one, as in JS. So some of the signers can use JS and others Rust.
+#[tokio::test]
+async fn signers_sign_for_a_shared_core_as_in_js() -> Result<()> {
+    let signing_keys = [1, 2, 3].map(|byte| SigningKey::from_bytes(&[byte; 32]));
+    let manifest = Manifest {
+        quorum: 2,
+        signers: signing_keys
+            .iter()
+            .flat_map(|key| Manifest::default_signer(key.verifying_key().to_bytes()).signers)
+            .collect(),
+        ..Manifest::default_signer([0; 32])
+    };
+    let mut repl = start_js().await?;
+    let js_storage = TempDir::new()?;
+    repl.run(format!(
+        "multisig = require('hypercore-v11/lib/multisig');
+shared = new Hypercore({:?}, {{ manifest: {} }});
+await shared.ready();
+own = shared.session({{ name: 'own' }});
+await own.append([Buffer.from('a'), Buffer.from('b'), Buffer.from('c')]);
+proofs = [];",
+        js_storage.path().display().to_string(),
+        to_js(&manifest)
+    ))
+    .await?;
+
+    let mut proofs = vec![];
+    for (signer, signing_key) in [(2, &signing_keys[2]), (0, &signing_keys[0])] {
+        let own_core = HypercoreBuilder::new(Storage::new_memory().await?)
+            .build()
+            .await?;
+        own_core.append_batch([b"a", b"b", b"c"]).await?;
+        let proof = own_core.sign_for(&manifest, signing_key, 3).await?;
+        assert_eq!(proof.signer, signer);
+        let js_signature = repl
+            .str_run(format!(
+                "signature = shared.core.verifier.sign(own.state.createTreeBatch(), {{ publicKey: hex('{}'), secretKey: hex('{}') }});
+proofs.push({{ signer: {signer}, signature, patch: 0, nodes: null }});
+output(signature.toString('hex'))",
+                HEXLOWER.encode(signing_key.verifying_key().as_bytes()),
+                HEXLOWER.encode(&signing_key.to_keypair_bytes()),
+            ))
+            .await?;
+        assert_eq!(HEXLOWER.encode(&proof.signature), js_signature);
+        proofs.push(proof);
+    }
+    let js_assembled = repl
+        .str_run("output(multisig.assemble(proofs).toString('hex'))")
+        .await?;
+    let assembled = MultiSignature::assemble(proofs).to_encoded_bytes()?;
+    assert_eq!(HEXLOWER.encode(&assembled), js_assembled);
+    repl.run("await own.close(); await shared.close();").await?;
     Ok(())
 }

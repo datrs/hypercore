@@ -2,7 +2,10 @@ pub mod common;
 
 use anyhow::Result;
 use common::{create_hypercore, get_test_key_pair, open_hypercore, storage_contains_data};
-use hypercore::{GetOptions, HypercoreBuilder, Storage};
+use hypercore::{
+    GetOptions, Hypercore, HypercoreBuilder, HypercoreError, Manifest, MultiSignature, SigningKey,
+    Storage, generate_signing_key,
+};
 use hypercore_schema::{RequestBlock, RequestUpgrade};
 use std::{
     future::Future,
@@ -485,5 +488,157 @@ async fn which_blocks_are_stored_survives_reopening_a_core_of_many_blocks() -> R
             );
         }
     }
+    Ok(())
+}
+
+/// Three signing keys, and the manifest of a core that two of them must sign.
+fn two_of_three_signers() -> ([SigningKey; 3], Manifest) {
+    let signing_keys = [(); 3].map(|()| generate_signing_key());
+    let manifest = Manifest {
+        quorum: 2,
+        signers: signing_keys
+            .iter()
+            .flat_map(|key| Manifest::default_signer(key.verifying_key().to_bytes()).signers)
+            .collect(),
+        ..Manifest::default_signer([0; 32])
+    };
+    (signing_keys, manifest)
+}
+
+async fn memory_core() -> Result<Hypercore> {
+    Ok(HypercoreBuilder::new(Storage::new_memory().await?)
+        .build()
+        .await?)
+}
+
+#[tokio::test]
+async fn a_quorum_appends_to_a_shared_core_again_after_reopening() -> Result<()> {
+    let ([a, b, c], manifest) = two_of_three_signers();
+    let (a_core, b_core) = (memory_core().await?, memory_core().await?);
+    let dir = Builder::new().prefix("quorum").tempdir()?;
+    let path = dir.path().to_string_lossy().to_string();
+    let shared = HypercoreBuilder::new(Storage::new_disk(&dir.path().to_path_buf(), true).await?)
+        .manifest(manifest.clone())
+        .build()
+        .await?;
+    assert!(!shared.info().writeable);
+
+    for own_core in [&a_core, &b_core] {
+        own_core.append_batch([b"0", b"1"]).await?;
+    }
+    let signature = MultiSignature::assemble(vec![
+        b_core.sign_for(&manifest, &b, 2).await?,
+        a_core.sign_for(&manifest, &a, 2).await?,
+    ]);
+    let appended = shared
+        .append_batch_with_signature([b"0", b"1"], &signature)
+        .await?;
+    assert_eq!(appended.length, 2);
+    drop(shared);
+
+    let shared = open_hypercore(&path).await?;
+    a_core.append(b"2").await?;
+    let signature = MultiSignature::assemble(vec![
+        a_core.sign_for(&manifest, &a, 3).await?,
+        a_core.sign_for(&manifest, &c, 3).await?,
+    ]);
+    shared
+        .append_batch_with_signature([b"2"], &signature)
+        .await?;
+    for (index, block) in [b"0", b"1", b"2"].into_iter().enumerate() {
+        assert_eq!(shared.get(index as u64).await?, Some(block.to_vec()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_append_without_the_signature_of_a_quorum_changes_nothing() -> Result<()> {
+    let ([a, b, _], manifest) = two_of_three_signers();
+    let shared = HypercoreBuilder::new(Storage::new_memory().await?)
+        .manifest(manifest.clone())
+        .build()
+        .await?;
+    let own_core = memory_core().await?;
+    own_core.append(b"block").await?;
+    let proof_a = own_core.sign_for(&manifest, &a, 1).await?;
+    let proof_b = own_core.sign_for(&manifest, &b, 1).await?;
+    let quorum = MultiSignature::assemble(vec![proof_a.clone(), proof_b.clone()]);
+
+    own_core.append(b"more").await?;
+    let proof_b_of_more = own_core.sign_for(&manifest, &b, 2).await?;
+    for (blocks, signature) in [
+        (&[&b"other"[..]][..], &quorum),
+        (&[b"block", b"more"], &quorum),
+        (
+            &[b"block"],
+            &MultiSignature::assemble(vec![proof_a.clone()]),
+        ),
+        (
+            &[b"block"],
+            &MultiSignature::assemble(vec![proof_a.clone(), proof_a.clone()]),
+        ),
+        (
+            &[b"block"],
+            &MultiSignature::assemble(vec![proof_a, proof_b_of_more]),
+        ),
+    ] {
+        let error = shared
+            .append_batch_with_signature(blocks, signature)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HypercoreError::InvalidSignature { .. }),
+            "{error}"
+        );
+        assert_eq!(shared.info().length, 0);
+    }
+    assert!(matches!(
+        shared.append(b"block").await,
+        Err(HypercoreError::NotWritable)
+    ));
+
+    // What was refused is not in the way of what is signed.
+    shared
+        .append_batch_with_signature([b"block"], &quorum)
+        .await?;
+    assert_eq!(shared.get(0).await?, Some(b"block".to_vec()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_signer_can_sign_for_a_shared_core() -> Result<()> {
+    let (_, manifest) = two_of_three_signers();
+    let own_core = memory_core().await?;
+    own_core.append(b"block").await?;
+    own_core
+        .sign_for(&manifest, &generate_signing_key(), 1)
+        .await
+        .unwrap_err();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_signer_can_sign_for_an_earlier_length() -> Result<()> {
+    let ([a, _, _], manifest) = two_of_three_signers();
+    let dir = Builder::new().prefix("earlier-length").tempdir()?;
+    let path = dir.path().to_string_lossy().to_string();
+    let own_core = create_hypercore(&path).await?;
+    let mut proofs = vec![own_core.sign_for(&manifest, &a, 0).await?];
+    for length in 1..=9 {
+        own_core.append(&[length]).await?;
+        proofs.push(own_core.sign_for(&manifest, &a, length.into()).await?);
+    }
+    drop(own_core);
+
+    // Reopened, so that the tree's nodes are read from storage.
+    let own_core = open_hypercore(&path).await?;
+    for (length, proof) in (0..).zip(&proofs) {
+        assert_eq!(own_core.sign_for(&manifest, &a, length).await?, *proof);
+    }
+    assert_eq!(own_core.info().length, 9);
+    assert!(matches!(
+        own_core.sign_for(&manifest, &a, 10).await,
+        Err(HypercoreError::BadArgument { .. })
+    ));
     Ok(())
 }
