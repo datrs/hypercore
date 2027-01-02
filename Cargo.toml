@@ -95,3 +95,7 @@ harness = false
 [[bench]]
 name = "disk"
 harness = false
+
+# Unreleased: refusing a channel.
+[patch.crates-io]
+hypercore-protocol = { path = "../protocol" }

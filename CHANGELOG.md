@@ -65,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+* A peer that opens another core than the one replicated is refused, as in JS. It used to wait for an
+  answer that never came.
 * A peer could crash a debug build, or send a release build's verification off with a wrong tree
   index, by sending an upgrade proof whose start and length overflow when added or doubled. This was
   checked before its signature, so any peer could. Such upgrades are now refused: a core can have at

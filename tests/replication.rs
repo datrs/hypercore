@@ -1,3 +1,4 @@
+use futures::StreamExt;
 use hypercore::{
     GetOptions, Hypercore, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Prologue,
     Storage, generate_signing_key,
@@ -7,6 +8,7 @@ use hypercore_handshake::{
     Cipher, CipherTrait,
     state_machine::{SecStream, hc_specific::generate_keypair},
 };
+use hypercore_protocol::{Event, Protocol, discovery_key};
 use std::time::Duration;
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use uint24le_framing::Uint24LELengthPrefixedFraming;
@@ -1766,4 +1768,31 @@ async fn a_replica_of_a_core_without_a_signer_serves_it_after_reopening() {
         get_all_via_attached_replicator(&reopened, &reader).await,
         [b"a", b"b", b"c"]
     );
+}
+
+/// A peer may want cores that we are not replicating. It is told that we do not have them, and the
+/// core that we do replicate still works on the same connection.
+#[tokio::test]
+async fn a_channel_for_another_core_is_refused() {
+    let (writer, _) = make_writer_reader(&[b"hello"]).await;
+    // The writer waits for the peer to open, as only the side that connected opens by itself.
+    let (peer_stream, writer_stream) = connected_pair();
+    let _replicating = tokio::spawn(writer.replicate(writer_stream));
+    let mut peer = Protocol::new(Box::new(peer_stream));
+    let other_key = [7; 32];
+    peer.open(other_key).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut next_event = async || peer.next().await.unwrap().unwrap();
+        assert!(matches!(next_event().await, Event::Handshake(_)));
+        assert_eq!(next_event().await, Event::Close(discovery_key(&other_key)));
+        peer.open(writer.key()).await.unwrap();
+        let opened = peer.next().await.unwrap().unwrap();
+        assert!(
+            matches!(&opened, Event::Channel(channel) if *channel.key() == writer.key()),
+            "{opened:?}"
+        );
+    })
+    .await
+    .expect("the writer never answered");
 }
